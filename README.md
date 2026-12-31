@@ -17,9 +17,10 @@ python3 -m unittest            # run the tests
 python3 recorder.py run        # record every image in images.txt
 python3 recorder.py changes    # list every change found so far
 python3 recorder.py show docker.io/library/postgres:16.16
+python3 recorder.py rebuild    # recreate the database from the saved files
 ```
 
-One run with the included list takes a few minutes.
+One run with the included list takes about 5 to 10 minutes.
 
 ## Run it every day on a Linux server
 
@@ -45,6 +46,34 @@ One run with the included list takes a few minutes.
    This records twice a day, so one failed run does not lose a whole day.
 6. Look at `data/recorder.log` the next day.
 
+## Get a message when a recording fails
+
+1. Create a free account at https://healthchecks.io and add one check.
+2. Set its schedule to `17 */12 * * *`, the time zone to the one your server
+   uses, and the grace time to 1 hour.
+3. On the server, save the check's address in a file called `alert_url.txt`:
+
+   ```sh
+   echo "https://hc-ping.com/your-own-code" > alert_url.txt
+   ```
+
+4. Run `sh daily.sh` and look for a green result on the website.
+
+You get a message when a recording fails, and also when no report arrives, for
+example because the server is off. Keep the address private. Git ignores the
+file.
+
+## Restore from a backup
+
+The files in `data/daily` are enough to recreate everything:
+
+```sh
+python3 recorder.py rebuild
+```
+
+It checks every saved file first, and it keeps the old database as
+`data/history.db.old`. Test this once in a fresh copy of the repository.
+
 ## What it saves
 
 - `data/daily/`: one CSV file for each run. These files are the real history.
@@ -59,6 +88,10 @@ Each check has one of three results:
 
 The program exits with an error code when more than 5% of the checks fail.
 `daily.sh` passes that code on, so a monitor can raise an alarm.
+
+Before each run, the program compares the computer's clock with the time on
+other servers. If the clock is more than 2 minutes wrong, it records nothing,
+because a history with wrong times is worthless.
 
 ## Read the results carefully
 

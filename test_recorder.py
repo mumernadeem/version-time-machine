@@ -4,7 +4,9 @@ import io
 import pathlib
 import tempfile
 import threading
+import time
 import unittest
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -70,7 +72,8 @@ class RecorderTest(unittest.TestCase):
 
     def run_once(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
-                mock.patch.object(recorder.time, "sleep"):
+                mock.patch.object(recorder.time, "sleep"), \
+                mock.patch.object(recorder, "clock_error", return_value=0):
             return recorder.main(["run", "--images", str(self.list), "--data", str(self.folder / "data"), "--delay", "0"])
 
     def rows(self):
@@ -131,6 +134,72 @@ class RecorderTest(unittest.TestCase):
         files = sorted((self.folder / "data" / "daily").glob("*.csv"))
         self.assertEqual(len(files), 2)
         self.assertIn(A, files[0].read_text(encoding="utf-8"))
+
+    def dump(self):
+        with contextlib.closing(recorder.open_database(self.folder / "data")) as db:
+            return db.execute("SELECT * FROM checks ORDER BY rowid").fetchall()
+
+    def rebuild(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            recorder.main(["rebuild", "--data", str(self.folder / "data")])
+        return out.getvalue()
+
+    def three_runs(self):
+        self.use("1.0.0", "2.0.0")
+        times = [f"2027-01-0{d}T00:00:0{s}Z" for d in (2, 3, 4) for s in range(4)]
+        with mock.patch.object(recorder, "now", side_effect=times):
+            self.run_once()
+            FakeRegistry.tags["1.0.0"] = B
+            self.run_once()
+            FakeRegistry.fail_next = [500] * 4
+            self.run_once()
+
+    def test_rebuild_gives_the_same_history(self):
+        self.three_runs()
+        before, changes = self.dump(), self.changes()
+        (self.folder / "data" / "history.db").unlink()
+        self.rebuild()
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(changes, [(A, B)])
+        self.assertEqual(self.changes(), changes)
+
+    def test_rebuild_keeps_the_old_database(self):
+        self.three_runs()
+        self.assertIn("6 checks", self.rebuild())
+        self.assertTrue((self.folder / "data" / "history.db.old").exists())
+
+    def test_rebuild_refuses_a_damaged_file_and_changes_nothing(self):
+        self.three_runs()
+        before = self.dump()
+        file = sorted((self.folder / "data" / "daily").glob("*.csv"))[1]
+        file.write_text(file.read_text(encoding="utf-8").replace(B, "sha256:broken"), encoding="utf-8")
+        with self.assertRaises(SystemExit) as stop:
+            self.rebuild()
+        self.assertIn("line 2", str(stop.exception))
+        self.assertEqual(self.dump(), before)
+
+    def test_wrong_clock_records_nothing(self):
+        for error, word in ((3840, "64 minutes ahead"), (-600, "10 minutes behind")):
+            with mock.patch.object(recorder, "clock_error", return_value=error):
+                with self.assertRaises(SystemExit) as stop:
+                    recorder.run(self.folder / "data", self.list, 0)
+            self.assertIn(word, str(stop.exception))
+        self.assertFalse((self.folder / "data").exists())
+
+    def test_clock_uses_the_middle_answer_and_needs_two(self):
+        def servers(*offsets):
+            answers = [mock.MagicMock(headers={"Date": formatdate(time.time() + o, usegmt=True)}) for o in offsets]
+            for answer in answers:
+                answer.__enter__.return_value = answer
+            return mock.patch.object(
+                recorder, "request",
+                side_effect=answers + [recorder.urllib.error.URLError("down")] * (3 - len(answers)))
+        with servers(0, 9999, 0):  # one server with a wrong clock does no harm
+            self.assertLess(abs(recorder.clock_error()), 5)
+        with servers(-600, -600):
+            self.assertAlmostEqual(recorder.clock_error(), 600, delta=5)
+        with servers(0), self.assertRaises(RuntimeError):
+            recorder.clock_error()
 
     def test_bad_line_in_list_stops_with_a_clear_message(self):
         self.list.write_text("postgres\n", encoding="utf-8")

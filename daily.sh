@@ -24,4 +24,10 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         git push -q origin HEAD || result=1
     fi
 fi
+
+# Report the result. If the reports stop, the alert service sends a message.
+if [ -s alert_url.txt ]; then
+    url=$(head -n 1 alert_url.txt | tr -d '[:space:]')
+    curl -fsS -m 10 --retry 5 -o /dev/null "$url/$result" || echo "The alert service did not answer."
+fi
 exit $result

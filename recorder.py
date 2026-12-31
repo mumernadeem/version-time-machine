@@ -5,6 +5,7 @@
     python3 recorder.py changes          list every change found so far
     python3 recorder.py show IMAGE       history of one image, for example
                                          docker.io/library/postgres:16.4
+    python3 recorder.py rebuild          recreate the database from data/daily
 
 A digest is the fingerprint of an image's exact content. This program only asks
 for digests. It never downloads an image. It needs Python 3.9 or newer and no
@@ -17,12 +18,14 @@ import os
 import pathlib
 import re
 import sqlite3
+import statistics
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 HERE = pathlib.Path(__file__).resolve().parent
 USER_AGENT = "version-time-machine/0.1"
@@ -36,6 +39,9 @@ IMAGE = re.compile(r"^([a-z0-9.-]+(?::\d+)?)/([a-z0-9._/-]+):([\w][\w.-]{0,127})
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 RETRY_CODES = {429, 500, 502, 503, 504}
 MAX_WAIT = 60
+CLOCK_SOURCES = ("https://github.com/", "https://quay.io/", "https://registry-1.docker.io/v2/")
+MAX_CLOCK_ERROR = 120  # seconds
+FILE_TIME = "%Y-%m-%dT%H%M%SZ"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -89,6 +95,40 @@ def with_retries(action, tries=4):
                 raise
             wait = 2 ** attempt
         time.sleep(min(wait, MAX_WAIT))
+
+
+def clock_error():
+    """Return how many seconds this computer's clock is ahead of other servers."""
+    errors = []
+    for url in CLOCK_SOURCES:
+        before = time.time()
+        try:
+            with request(url, "HEAD") as answer:
+                date = answer.headers.get("Date", "")
+        except urllib.error.HTTPError as err:  # even a refusal tells us the time
+            date = err.headers.get("Date", "")
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            continue
+        middle = (before + time.time()) / 2
+        try:
+            errors.append(middle - parsedate_to_datetime(date).timestamp())
+        except (TypeError, ValueError):
+            continue
+    if len(errors) < 2:
+        raise RuntimeError("fewer than two servers told us the time")
+    return statistics.median(errors)
+
+
+def check_clock():
+    """Stop before recording anything if the times would be wrong."""
+    try:
+        error = clock_error()
+    except RuntimeError as err:
+        sys.exit(f"Nothing recorded: could not check the clock ({err}).")
+    if abs(error) > MAX_CLOCK_ERROR:
+        side = "ahead" if error > 0 else "behind"
+        sys.exit(f"Nothing recorded: this computer's clock is {abs(error) / 60:.0f} "
+                 f"minutes {side}. Correct the clock and try again.")
 
 
 def get_token(challenge):
@@ -172,6 +212,7 @@ def run(folder, images_file, delay):
     images = read_images(images_file)
     if not images:
         sys.exit("The image list is empty.")
+    check_clock()
     db = open_database(folder)
     started = now()
     with db:
@@ -217,6 +258,57 @@ def save_file(folder, started, results):
     os.replace(draft, path)
 
 
+def read_file(path):
+    """Read one saved run and refuse a damaged file."""
+    try:
+        started = datetime.strptime(path.stem, FILE_TIME).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        sys.exit(f"Unexpected file name: {path.name}")
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    for number, row in enumerate(rows, 2):
+        status, digest = row.get("status"), row.get("digest") or ""
+        good = (status == "found" and DIGEST.match(digest)) or (
+            status in ("missing", "error") and not digest)
+        if not good or not row.get("checked_at") or not IMAGE.match(row.get("image") or ""):
+            sys.exit(f"Damaged file: {path.name}, line {number}")
+    if not rows:
+        sys.exit(f"Empty file: {path.name}")
+    return started, rows
+
+
+def rebuild(folder):
+    """Recreate history.db from the saved files. The old database is kept."""
+    files = sorted((folder / "daily").glob("*.csv"))
+    if not files:
+        sys.exit("There are no saved files to rebuild from.")
+    saved = [read_file(path) for path in files]  # check everything before writing
+    draft, target, old = (folder / name for name in ("history.db.new", "history.db", "history.db.old"))
+    draft.unlink(missing_ok=True)
+    db = sqlite3.connect(draft)
+    db.executescript(SCHEMA)
+    total = 0
+    with db:
+        for started, rows in saved:
+            run_id = db.execute("INSERT INTO runs (started_at, finished_at) VALUES (?, ?)",
+                                (started, rows[-1]["checked_at"])).lastrowid
+            db.executemany("INSERT INTO checks VALUES (?, ?, ?, ?, ?, ?)", [
+                (run_id, r["checked_at"], r["image"], r["status"],
+                 r["digest"] or None, r["error"] or None) for r in rows])
+            total += len(rows)
+    changes = len(list(find_changes(db)))
+    db.close()
+    print(f"Rebuilt {len(files)} run(s) with {total} checks and {changes} change(s).")
+    if target.exists():
+        current = sqlite3.connect(target)
+        before = current.execute("SELECT count(*) FROM checks").fetchone()[0]
+        current.close()
+        print(f"The old database had {before} checks. It is saved as {old.name}.")
+        os.replace(target, old)
+    os.replace(draft, target)
+    return 0
+
+
 def print_change(change):
     print(f"{change['image']}\n  between {change['last_seen']} and {change['noticed']}"
           f"\n  old {change['old']}\n  new {change['new']}")
@@ -224,7 +316,7 @@ def print_change(change):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Record what container image tags point to.")
-    parser.add_argument("command", choices=["run", "changes", "show"])
+    parser.add_argument("command", choices=["run", "changes", "show", "rebuild"])
     parser.add_argument("image", nargs="?")
     parser.add_argument("--images", type=pathlib.Path, default=HERE / "images.txt")
     parser.add_argument("--data", type=pathlib.Path, default=HERE / "data")
@@ -232,6 +324,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "run":
         return run(args.data, args.images, args.delay)
+    if args.command == "rebuild":
+        return rebuild(args.data)
     db = open_database(args.data)
     if args.command == "changes":
         changes = list(find_changes(db))

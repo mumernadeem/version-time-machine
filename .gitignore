@@ -2,3 +2,4 @@ data/history.db*
 data/recorder.log
 data/lock
 __pycache__/
+alert_url.txt
