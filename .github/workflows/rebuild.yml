@@ -55,7 +55,7 @@ jobs:
       - name: Check that a pod cannot reach the other programs of the server
         run: |
           python3 -m http.server 5901 --bind 0.0.0.0 > /dev/null 2>&1 &
-          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors -o /dev/null http://10.42.0.1:5901/
+          curl -fsS --max-time 5 --retry 10 --retry-delay 1 --retry-all-errors -o /dev/null http://10.42.0.1:5901/
           connect() {
             sudo k3s kubectl -n website exec deployment/website -c website -- \
               python -c "import socket; socket.create_connection(('10.42.0.1', $1), 5)"

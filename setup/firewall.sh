@@ -11,7 +11,7 @@ PODS=10.42.0.0/16
 
 input_rule() { iptables -w 30 "$1" INPUT ${2:-} -j VTM-IN; }
 forward_rule() { iptables -w 30 "$1" FORWARD ${2:-} -j VTM-FWD; }
-raw_rule() { iptables -w 30 -t raw "$1" PREROUTING ${2:-} -s "$PODS" -j VTM-RAW; }
+raw_rule() { iptables -w 30 -t raw "$1" PREROUTING ${2:-} ! -i lo -s "$PODS" -j VTM-RAW; }
 ipv6_rule() { ip6tables -w 30 "$1" INPUT ${2:-} ! -i lo -p tcp -m multiport --dports 6443,9100,10250 -j DROP; }
 
 if [ "${1:-}" = remove ]; then
@@ -50,7 +50,8 @@ COMMIT
 COMMIT
 RULES
 # VTM-RAW says what a pod may not reach. It works before the rules of Kubernetes and Docker, which
-# would let everything through.
+# would let everything through. "! -i lo" leaves out the server when it talks to itself, because it
+# can use an address of the pod network for that.
 # - 169.254.x.x: Oracle lets only root reach the disks and secrets of the server there. Pods may use
 #   only the name server.
 # - The server itself: pods need the three ports of Kubernetes and may answer the server ("! --syn").
