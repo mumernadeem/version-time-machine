@@ -1,0 +1,135 @@
+# Prometheus and Grafana, made small enough for one server that also does other work.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: 96.11.0
+    helm:
+      releaseName: monitoring
+      valuesObject:
+        # Failed recordings are already reported by healthchecks.io. Other alarms are shown in Grafana.
+        alertmanager: {enabled: false}
+
+        # K3s runs these parts inside one program, so they have no address of their own.
+        kubeApiServer: {enabled: false}
+        kubeControllerManager: {enabled: false}
+        kubeScheduler: {enabled: false}
+        kubeProxy: {enabled: false}
+        kubeEtcd: {enabled: false}
+        coreDns: {enabled: false}
+        defaultRules:
+          rules:
+            alertmanager: false
+            etcd: false
+            kubeControllerManager: false
+            kubeProxy: false
+            kubeSchedulerAlerting: false
+            kubeSchedulerRecording: false
+            windows: false
+          disabled:
+            PrometheusNotConnectedToAlertmanagers: true
+            Watchdog: true
+            InfoInhibitor: true
+
+        kubelet:
+          serviceMonitor:
+            interval: 60s
+            metricRelabelings:
+              - action: drop
+                sourceLabels: [__name__, le]
+                regex: (csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\.0)?
+              # In K3s, the kubelet also reports the numbers of all other parts. They need much memory.
+              - action: drop
+                sourceLabels: [__name__]
+                regex: (apiserver|etcd|scheduler)_.*|(workqueue|rest_client)_.*_bucket
+
+        prometheusOperator:
+          admissionWebhooks: {enabled: false}
+          tls: {enabled: false}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          prometheusConfigReloader:
+            resources:
+              requests: {cpu: 5m, memory: 24Mi}
+              limits: {memory: 64Mi}
+
+        prometheus:
+          service: {clusterIP: 10.43.0.24}
+          prometheusSpec:
+            retention: 30d
+            retentionSize: 6GB
+            scrapeInterval: 60s
+            evaluationInterval: 60s
+            # Accept the ServiceMonitor and the rules of every app, not only of this chart.
+            serviceMonitorSelectorNilUsesHelmValues: false
+            ruleSelectorNilUsesHelmValues: false
+            resources:
+              requests: {cpu: 100m, memory: 512Mi}
+              limits: {memory: 1536Mi}
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: local-path
+                  accessModes: [ReadWriteOnce]
+                  resources:
+                    requests: {storage: 10Gi}
+
+        grafana:
+          admin:
+            existingSecret: grafana-admin  # setup/server.yml creates it
+            userKey: admin-user
+            passwordKey: admin-password
+          testFramework: {enabled: false}
+          service: {clusterIP: 10.43.0.23}
+          defaultDashboardsTimezone: browser
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+            limits: {memory: 512Mi}
+          sidecar:
+            resources:
+              requests: {cpu: 5m, memory: 64Mi}
+              limits: {memory: 192Mi}
+            datasources:
+              alertmanager: {enabled: false}
+          grafana.ini:
+            server: {root_url: "http://127.0.0.1:3000/"}
+            analytics: {reporting_enabled: false, check_for_updates: false, check_for_plugin_updates: false}
+            news: {news_feed_enabled: false}
+            security: {disable_gravatar: true}
+            snapshots: {external_enabled: false}
+            plugins:
+              preinstall_disabled: true
+              # Only Prometheus is used here. Each of these would run as a program of its own.
+              disable_plugins: elasticsearch,tempo,zipkin,opentsdb,stackdriver,mssql,jaeger,loki,mysql,influxdb,cloudwatch,grafana-postgresql-datasource,grafana-pyroscope-datasource,grafana-azure-monitor-datasource
+
+        kube-state-metrics:
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 160Mi}
+
+        prometheus-node-exporter:
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {memory: 96Mi}
+          defaultArgs:
+            - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/credentials/.+|run/containerd/.+|run/k3s/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+            - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true  # some of the object types are too big for the usual way
+    retry:
+      limit: -1
+      refresh: true
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}

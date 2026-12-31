@@ -58,7 +58,94 @@ all changes in a list or in a feed reader. The page `/api` explains the API.
 The website only reads the files in `data/daily`. It never writes there, and
 the recorder does not need it. It notices new recordings by itself.
 
-To keep it running on an Ubuntu server, with the folder in
+The page `/metrics` has numbers for Prometheus.
+
+## The website on Kubernetes
+
+```
+change on "main"  ->  GitHub tests it and builds an image  ->  branch "release"
+                                                                      |
+visitor  <-  website  <-  Kubernetes (K3s)  <-  Argo CD follows this branch
+```
+
+- `deploy/website/`: the website, its alarm rules and its Grafana dashboard
+- `deploy/apps/`: what Argo CD installs: the website, and Prometheus with Grafana
+- `setup/server.yml`: sets up a server with Ansible
+- `.github/`: the tests, the release, and a test that rebuilds everything on a
+  new server after each release
+
+The recorder does not run in Kubernetes. It keeps its own schedule, so the
+history grows even when Kubernetes or the website is broken. The website reads
+the recordings from GitHub and looks for new ones every 2 minutes.
+
+### Set up a server
+
+You need Ubuntu 24.04 on an ARM processor, 4 GB of free memory and 10 GB of
+free disk. The server can also do other work. Ports 80 and 443 are not used.
+On GitHub, the newest run of "Release" must be green. If it is red, open it and
+read the error message. It says what to do.
+
+```sh
+cd ~/version-time-machine
+sh setup/check.sh                          # is there room? changes nothing
+apt install --no-install-recommends ansible-core
+ansible-playbook setup/server.yml          # about 10 minutes
+```
+
+You can run the last command again at any time. Nothing releases a change in
+`setup/` by itself. After you pushed one, run this on the server:
+
+```sh
+cd ~/version-time-machine && git pull --rebase origin main && ansible-playbook setup/server.yml
+```
+
+### Open it
+
+Nothing is open to the internet. Run one of these on your own computer:
+
+| What | Command | Then open |
+| --- | --- | --- |
+| Website | `ssh -N -L 8321:10.43.0.21:80 root@your-server` | http://127.0.0.1:8321 |
+| Argo CD | `ssh -N -L 8080:10.43.0.22:80 root@your-server` | http://127.0.0.1:8080 |
+| Grafana | `ssh -N -L 3000:10.43.0.23:80 root@your-server` | http://127.0.0.1:3000 |
+| Prometheus | `ssh -N -L 9090:10.43.0.24:9090 root@your-server` | http://127.0.0.1:9090 |
+
+The user name is `admin`. These commands show the passwords on the server:
+
+```sh
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+### Change it, and go back
+
+Commit a change, then run `git pull --rebase origin main` and `git push`. The
+pull is needed because the server adds its recordings to `main`. If the tests
+pass, the website changes a few minutes later. The old version keeps running
+until the new one answers. To go back, run `git revert`, then pull and push in
+the same way. Do not change things with `kubectl`, because Argo CD puts them
+back.
+
+The recorder is different. The server takes a new `recorder.py`, `images.txt`
+or `daily.sh` with its next recording, even if the tests on GitHub fail, and
+uses it from the recording after that. If the recorder cannot start or cannot
+read the list, the server keeps the old files and reports a failed run. Run
+`python3 -m unittest` before you push such a change.
+
+### Remove it
+
+```sh
+k3s-uninstall.sh
+vtm-firewall remove
+rm -r /etc/systemd/system/k3s.service.d /usr/local/sbin/vtm-firewall /etc/sysctl.d/90-version-time-machine.conf /usr/local/lib/k3s-install.sh
+```
+
+This deletes everything in Kubernetes, also the numbers in Prometheus. The
+recordings and the recorder stay.
+
+## The website without Kubernetes
+
+One server and no automatic releases, with the folder in
 `/root/version-time-machine`:
 
 ```sh
@@ -71,17 +158,8 @@ curl http://127.0.0.1:8321/healthz        # must say: ok
 
 After you change a file, run `systemctl restart version-time-machine`. If you
 changed `website.service`, run the `cp` and `daemon-reload` lines again first.
-To read the messages, run `journalctl -u version-time-machine`.
-
-Only the server itself can open this address. To see the website on your own
-computer, run this command there and open http://127.0.0.1:8321:
-
-```sh
-ssh -N -L 8321:127.0.0.1:8321 root@your-server
-```
-
-For the public, put a web server with HTTPS in front of it, such as Caddy, and
-set `VTM_URL` in `website.service` to the public address.
+To see the website on your own computer, run
+`ssh -N -L 8321:127.0.0.1:8321 root@your-server`.
 
 ## Get a message when a recording fails
 

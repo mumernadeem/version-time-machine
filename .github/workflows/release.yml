@@ -1,0 +1,87 @@
+# Every change on "main" is tested, built and released. New recordings alone start nothing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["data/**", "**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release after the other. .github/release.sh skips a commit when main has newer code.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/mumernadeem/version-time-machine
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the programs
+        run: python3 -W error::ResourceWarning -m unittest
+      - name: Check the Kubernetes files
+        run: sh .github/check.sh
+
+  release:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the image
+        run: docker build --pull -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Test the image with the same limits as in Kubernetes
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src "$IMAGE:$GITHUB_SHA" python -m unittest
+          docker run -d --name website --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD/data:/data:ro" -e VTM_DATA=/data -p 127.0.0.1:8321:8321 "$IMAGE:$GITHUB_SHA"
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8321/healthz
+          curl -fsS http://127.0.0.1:8321/metrics | grep '^vtm_recordings '
+          docker logs website
+          docker rm -f website
+
+      - name: Upload the image
+        id: upload
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker logout ghcr.io
+          name=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")
+          echo "digest=${name#*@}" >> "$GITHUB_OUTPUT"
+
+      - name: Check that everybody can download the image
+        env:
+          DIGEST: ${{ steps.upload.outputs.digest }}
+        run: |
+          for try in 1 2 3 4 5; do
+            if docker manifest inspect "$IMAGE@$DIGEST" > /dev/null; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::The image is private. Open https://github.com/users/mumernadeem/packages/container/version-time-machine/settings, choose 'Change visibility', then 'Public'. Then open the newest run of Release and choose 'Re-run failed jobs'. You need to do this only once."
+          exit 1
+
+      - name: Release
+        env:
+          DIGEST: ${{ steps.upload.outputs.digest }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          sh .github/release.sh "$DIGEST"

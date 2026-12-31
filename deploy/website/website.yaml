@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: website
+  labels:
+    # Kubernetes refuses every pod here that asks for more rights than it needs.
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: website
+  labels:
+    app.kubernetes.io/name: website
+spec:
+  replicas: 1
+  strategy:
+    # Start the new version first, and stop the old one only when the new one answers.
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: website
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: website
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65533
+        runAsGroup: 65533
+        fsGroup: 65533
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Copies the recordings from GitHub and keeps them up to date. It runs next to the website
+        # ("restartPolicy: Always"). The website needs nothing from the server that records.
+        - name: history
+          image: registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5
+          restartPolicy: Always
+          args:
+            - --repo=https://github.com/mumernadeem/version-time-machine
+            - --ref=main
+            # A folder inside the volume, so that it belongs to this user. Git insists on that.
+            - --root=/git/root
+            - --link=current
+            - --period=2m
+            # If GitHub does not answer, keep the old files and try again.
+            - --max-failures=-1
+            # The website may still be reading the old files.
+            - --stale-worktree-timeout=10m
+          startupProbe:
+            exec:
+              command: ["/usr/bin/test", "-d", "/git/root/current/data/daily"]
+            periodSeconds: 2
+            failureThreshold: 150
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: git, mountPath: /git}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: website
+          image: website
+          env:
+            - {name: VTM_DATA, value: /git/root/current/data}
+            - {name: VTM_URL, value: "http://127.0.0.1:8321"}  # becomes the public address later
+          ports:
+            - {name: http, containerPort: 8321}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            # Only "does it answer?". Missing data is no reason for a restart.
+            tcpSocket: {port: http}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              sleep: {seconds: 10}  # visitors move to the new pod first
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: git, mountPath: /git, readOnly: true}
+      volumes:
+        - {name: git, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: website
+  labels:
+    app.kubernetes.io/name: website
+spec:
+  # A fixed address, so that an SSH tunnel can always find it. Only the server itself can reach it.
+  clusterIP: 10.43.0.21
+  selector:
+    app.kubernetes.io/name: website
+  ports:
+    - {name: http, port: 80, targetPort: http}

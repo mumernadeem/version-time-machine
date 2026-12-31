@@ -19,9 +19,20 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if ! git diff --cached --quiet -- data/daily; then
         git commit -q -m "Recording $(date -u +%Y-%m-%dT%H:%MZ)" -- data/daily || result=1
     fi
-    # Upload only when a remote copy has been set up.
-    if git remote get-url origin >/dev/null 2>&1; then
-        git push -q origin HEAD || result=1
+    # Upload only when a remote copy has been set up. If somebody changed the code on GitHub in the
+    # meantime, the upload is refused. Then get those changes and put the recording on top. If they
+    # do not fit or do not work, go back to the old files, so that the recording always goes on.
+    if git remote get-url origin >/dev/null 2>&1 && ! git push -q origin HEAD; then
+        old=$(git rev-parse HEAD)
+        if git pull -q --rebase origin "$(git rev-parse --abbrev-ref HEAD)" &&
+            python3 -c 'import recorder; recorder.read_images(recorder.HERE / "images.txt")'; then
+            git push -q origin HEAD || result=1
+        else
+            git rebase --abort 2>/dev/null
+            git reset -q --keep "$old"
+            echo "The changes on GitHub were not used. The recording is saved here, but not uploaded."
+            result=1
+        fi
     fi
 fi
 

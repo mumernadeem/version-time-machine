@@ -1,0 +1,21 @@
+# The only thing that Argo CD is told by hand. Everything else it finds in the branch "release".
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mumernadeem/version-time-machine
+    targetRevision: release
+    path: deploy/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    retry:
+      limit: -1
+      refresh: true
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}

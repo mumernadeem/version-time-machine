@@ -1,0 +1,52 @@
+# K3s reads this file from its manifests folder and installs Argo CD with Helm.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: argocd
+  namespace: kube-system
+spec:
+  repo: https://argoproj.github.io/argo-helm
+  chart: argo-cd
+  version: 10.20.14
+  targetNamespace: argocd
+  createNamespace: true
+  failurePolicy: retry
+  timeout: 15m
+  valuesContent: |
+    dex: {enabled: false}
+    notifications: {enabled: false}
+    applicationSet: {replicas: 0}
+    configs:
+      params:
+        # Without TLS, because it can be opened only through an SSH tunnel.
+        "server.insecure": true
+    controller:
+      resources:
+        requests: {cpu: 100m, memory: 384Mi}
+        limits: {memory: 1Gi}
+    repoServer:
+      resources:
+        requests: {cpu: 50m, memory: 128Mi}
+        limits: {memory: 768Mi}
+    server:
+      resources:
+        requests: {cpu: 25m, memory: 96Mi}
+        limits: {memory: 256Mi}
+    redis:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+    extraObjects:
+      # The chart cannot give its own Service a fixed address.
+      - apiVersion: v1
+        kind: Service
+        metadata:
+          name: argocd-fixed
+          namespace: argocd
+        spec:
+          clusterIP: 10.43.0.22
+          selector:
+            app.kubernetes.io/name: argocd-server
+            app.kubernetes.io/instance: argocd
+          ports:
+            - {name: http, port: 80, targetPort: 8080}

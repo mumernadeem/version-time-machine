@@ -16,6 +16,8 @@ import os
 import pathlib
 import string
 import sys
+import threading
+import time
 import traceback
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +39,7 @@ MAX_RESULTS = 100
 MAX_PASTE = 4000  # a long command can be pasted into the search box
 MAX_QUERY = 300   # the part that is shown and searched
 SHOWN_DAYS = 90
+UNCOUNTED = ("/healthz", "/metrics")  # only Kubernetes and Prometheus ask for these
 TEXT = "text/plain; charset=utf-8"
 FEED_ID = uuid.UUID("5f0c3c5e-3a56-4a3b-9d53-0f8f5a0f6f11")  # never change this
 
@@ -194,8 +197,8 @@ def page(title, body, site, code="200 OK", search=True):
 class Site:
     """One request. It keeps the same history from start to end."""
 
-    def __init__(self, history, now, url):
-        self.history, self.now, self.url = history, now, url
+    def __init__(self, history, now, url, visits):
+        self.history, self.now, self.url, self.visits = history, now, url, visits
         self.today = now.date()
 
     def status_line(self):
@@ -496,12 +499,30 @@ if the content is different.</dd>
         good = bool(self.history.recordings)
         return "200 OK" if good else "503 Service Unavailable", TEXT, b"ok\n" if good else b"no data\n"
 
+    def metrics(self, query):
+        """Numbers for Prometheus: is the collection healthy, and is the website?"""
+        h = self.history
+        checks = {"found": 0, "missing": 0, "error": 0}
+        for image in h.images.values():
+            if image.watched:  # it was part of the newest recording
+                checks[image.status if image.last_answer == image.last_checked else "error"] += 1
+        numbers = [
+            ("vtm_recordings", "gauge", "Recordings that were loaded.", {"": len(h.recordings)}),
+            ("vtm_last_recording_timestamp_seconds", "gauge", "Start of the newest recording. 0 means none.",
+             {"": int(parse_time(h.recordings[-1]).timestamp()) if h.recordings else 0}),
+            ("vtm_last_recording_checks", "gauge", "Results of the newest recording.",
+             {f'{{result="{result}"}}': number for result, number in checks.items()}),
+            ("vtm_changes", "gauge", "Changes in the whole history.", {"": len(h.changes)}),
+            ("vtm_missing_days", "gauge", "Days without any usable recording.", {"": len(h.missing_days(self.today))}),
+            ("vtm_damaged_files", "gauge", "Recordings that could not be read.", {"": len(h.damaged)})]
+        return "200 OK", "text/plain; version=0.0.4; charset=utf-8", write_metrics(numbers + self.visits.numbers())
+
     # ----- choosing the page -----
 
     def answer(self, path, query):
         pages = {"/": self.home, "/search": self.search, "/changes": self.changes, "/changes.atom": self.feed,
                  "/api": self.api_page, "/api/v1/images": self.api_images, "/api/v1/changes": self.api_changes,
-                 "/api/v1/status": self.api_status, "/healthz": self.health}
+                 "/api/v1/status": self.api_status, "/healthz": self.health, "/metrics": self.metrics}
         if path in pages:
             return pages[path](query)
         if path.startswith("/image/"):
@@ -515,6 +536,36 @@ if the content is different.</dd>
         if path.startswith("/api/"):
             return as_json({"error": "This address does not exist. See /api."}, "404 Not Found")
         return self.not_found()
+
+
+class Visits:
+    """Count the answers and the time they took. Nothing about the visitors is kept."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.codes = {"200": 0, "500": 0}  # start at 0, so that the first error is seen as a rise
+        self.seconds = 0.0
+
+    def add(self, code, seconds):
+        with self.lock:
+            self.codes[code] = self.codes.get(code, 0) + 1
+            self.seconds += seconds
+
+    def numbers(self):
+        with self.lock:
+            codes, seconds = dict(self.codes), self.seconds
+        return [("vtm_answers_total", "counter", "Answers by status code, without health checks.",
+                 {f'{{code="{code}"}}': number for code, number in sorted(codes.items())}),
+                ("vtm_answer_seconds_total", "counter", "Time spent on these answers.", {"": round(seconds, 6)})]
+
+
+def write_metrics(numbers):
+    """Write numbers in the text format of Prometheus."""
+    lines = []
+    for name, kind, text, values in numbers:
+        lines += [f"# HELP {name} {text}", f"# TYPE {name} {kind}"]
+        lines += [f"{name}{labels} {value}" for labels, value in values.items()]
+    return ("\n".join(lines) + "\n").encode()
 
 
 def whole_number(text, least, most):
@@ -535,9 +586,10 @@ def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), chec
     """Make the web application. The settings can also come from the environment."""
     folder = pathlib.Path(data or os.environ.get("VTM_DATA") or HERE / "data") / "daily"
     site_url = (url or os.environ.get("VTM_URL") or "http://127.0.0.1:8321").rstrip("/")
-    store = Store(folder, check_every)
+    store, visits = Store(folder, check_every), Visits()
 
     def app(environ, start_response):
+        started = time.perf_counter()
         method = environ["REQUEST_METHOD"]
         path = environ.get("PATH_INFO", "").encode("latin-1").decode("utf-8", "replace") or "/"
         if method not in ("GET", "HEAD"):
@@ -549,7 +601,7 @@ def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), chec
         except ValueError:
             query = {}
         try:
-            code, kind, body = Site(store.current(), now(), site_url).answer(path, query)
+            code, kind, body = Site(store.current(), now(), site_url, visits).answer(path, query)
         except Exception:  # show visitors a short message and keep the details in the log
             traceback.print_exc(file=sys.stderr)
             code, kind, body = "500 Internal Server Error", TEXT, b"Something went wrong.\n"
@@ -557,10 +609,12 @@ def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), chec
         if code.startswith("302"):
             headers.append(("Location", body.decode()))
         if code.startswith("200"):
-            age = 86400 if path in ("/style.css", "/icon.svg", "/favicon.ico") else 0 if path == "/healthz" else 60
+            age = 86400 if path in ("/style.css", "/icon.svg", "/favicon.ico") else 0 if path in UNCOUNTED else 60
             headers.append(("Cache-Control", f"public, max-age={age}" if age else "no-store"))
         if path.startswith("/api/") or path == "/changes.atom":
             headers.append(("Access-Control-Allow-Origin", "*"))
+        if path not in UNCOUNTED:
+            visits.add(code[:3], time.perf_counter() - started)
         start_response(code, headers)
         return [b"" if method == "HEAD" else body]
 

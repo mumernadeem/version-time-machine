@@ -1,0 +1,75 @@
+# Proves that everything can be rebuilt from Git: after each release, it sets up a new, empty
+# server with setup/server.yml and checks that the website, Argo CD and Prometheus work on it.
+name: Rebuild from Git
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebuild
+  cancel-in-progress: true
+
+jobs:
+  rebuild:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Add the firewall rules that Oracle servers have
+        run: |
+          sudo iptables -A INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT
+          sudo iptables -A INPUT -p icmp -j ACCEPT
+          sudo iptables -A INPUT -i lo -j ACCEPT
+          sudo iptables -A INPUT -p tcp -m state --state NEW -m tcp --dport 22 -j ACCEPT
+          sudo iptables -A INPUT -j REJECT --reject-with icmp-host-prohibited
+          sudo iptables -A FORWARD -j REJECT --reject-with icmp-host-prohibited
+
+      - name: Install the Ansible version of Ubuntu 24.04
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends ansible-core
+
+      - name: Set up the server
+        run: sudo /usr/bin/ansible-playbook setup/server.yml
+
+      - name: Set it up again. Nothing may change
+        run: |
+          sudo /usr/bin/ansible-playbook setup/server.yml | tee again.txt
+          grep -Eq 'changed=0 .*failed=0' again.txt
+
+      - name: Check that everything works together
+        run: sudo sh .github/check-server.sh
+
+      - name: Check that a pod cannot reach the other programs of the server
+        run: |
+          python3 -m http.server 5901 --bind 0.0.0.0 > /dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors -o /dev/null http://10.42.0.1:5901/
+          connect() {
+            sudo k3s kubectl -n website exec deployment/website -c website -- \
+              python -c "import socket; socket.create_connection(('10.42.0.1', $1), 5)"
+          }
+          connect 6443   # the Kubernetes API must be open
+          if connect 5901; then echo "::error::The port is open for pods."; exit 1; fi
+
+      - name: Show what happened
+        if: always()
+        run: |
+          sudo k3s kubectl -n argocd get applications || true
+          sudo k3s kubectl get pods -A -o wide || true
+          sudo k3s kubectl top pods -A --sort-by=memory || true
+          sudo k3s kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp | tail -n 40 || true
+          sudo k3s kubectl -n argocd get applications -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.status.operationState.message}{" "}{.status.conditions}{"\n"}{end}' || true
+          sudo k3s kubectl -n website logs deployment/website --all-containers --tail=30 || true
+          sudo iptables -S INPUT; sudo iptables -S FORWARD; free -m; df -h /

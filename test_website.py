@@ -305,6 +305,36 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn("No new recording since", self.get("/")[2])
         self.assertTrue(self.json("/api/v1/status")[1]["late"])
 
+    def test_metrics(self):
+        def numbers():
+            code, headers, body = self.get("/metrics")
+            self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
+            lines = body.splitlines()
+            named = {line.split()[2] for line in lines if line.startswith("# TYPE ")}
+            values = dict(line.rsplit(" ", 1) for line in lines if not line.startswith("#"))
+            self.assertEqual({name.partition("{")[0] for name in values}, named)
+            return {name: float(value) for name, value in values.items()}
+        self.get("/")
+        self.get("/nothing")
+        self.get("/healthz")
+        first = numbers()
+        self.assertEqual(first["vtm_recordings"], 5)
+        self.assertEqual(first["vtm_last_recording_timestamp_seconds"],
+                         datetime(2027, 1, 6, 0, 17, tzinfo=timezone.utc).timestamp())
+        self.assertEqual((first["vtm_missing_days"], first["vtm_damaged_files"]), (1, 0))
+        self.assertEqual(first["vtm_changes"], self.json("/api/v1/status")[1]["changes"])
+        self.assertEqual((first['vtm_answers_total{code="200"}'], first['vtm_answers_total{code="404"}']), (1, 1))
+        self.assertEqual(first['vtm_answers_total{code="500"}'], 0)
+        self.assertGreater(first["vtm_answer_seconds_total"], 0)
+        # OLD left the list, so the newest recording has two images.
+        self.assertEqual([first[f'vtm_last_recording_checks{{result="{r}"}}'] for r in ("found", "missing", "error")],
+                         [2, 0, 0])
+        self.record("2027-01-06T08:17:00Z", {PG: "error", APP: "missing", OLD: A})
+        self.start()
+        second = numbers()
+        self.assertEqual([second[f'vtm_last_recording_checks{{result="{r}"}}'] for r in ("found", "missing", "error")],
+                         [1, 1, 1])
+
     def test_empty_start(self):
         with tempfile.TemporaryDirectory() as folder:
             self.data = pathlib.Path(folder)
@@ -312,6 +342,7 @@ class WebsiteTest(unittest.TestCase):
             for address in ("/", "/changes", "/search?q=a", "/api", "/api/v1/status", "/changes.atom"):
                 self.assertEqual(self.get(address)[0], 200, address)
             self.assertEqual(self.get("/healthz")[0], 503)
+            self.assertIn("\nvtm_last_recording_timestamp_seconds 0\n", self.get("/metrics")[2])
 
     def test_first_page_before_any_change(self):
         for path in list((self.data / "daily").glob("*.csv"))[1:]:

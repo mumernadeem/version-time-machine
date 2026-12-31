@@ -201,6 +201,9 @@ class RecorderTest(unittest.TestCase):
         with servers(0), self.assertRaises(RuntimeError):
             recorder.clock_error()
 
+    def test_the_included_list_is_readable(self):
+        self.assertTrue(recorder.read_images(recorder.HERE / "images.txt"))
+
     def test_bad_line_in_list_stops_with_a_clear_message(self):
         self.list.write_text("postgres\n", encoding="utf-8")
         with self.assertRaises(SystemExit) as stop:
