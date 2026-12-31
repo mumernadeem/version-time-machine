@@ -1,0 +1,33 @@
+# Runs the website in the background and starts it again after a restart.
+# README.md explains how to install it.
+[Unit]
+Description=Version time machine website
+After=network.target
+
+[Service]
+# Gunicorn reports when it is ready, so a failed start is seen at once.
+Type=notify
+# A new user without any rights, made only for this service. It sees these files and cannot change them.
+DynamicUser=yes
+BindReadOnlyPaths=/root/version-time-machine/website.py:/srv/vtm/website.py
+BindReadOnlyPaths=/root/version-time-machine/history.py:/srv/vtm/history.py
+BindReadOnlyPaths=/root/version-time-machine/recorder.py:/srv/vtm/recorder.py
+BindReadOnlyPaths=/root/version-time-machine/style.css:/srv/vtm/style.css
+BindReadOnlyPaths=/root/version-time-machine/data/daily:/srv/vtm/data/daily
+WorkingDirectory=/srv/vtm
+Environment=VTM_URL=http://127.0.0.1:8321 PYTHONDONTWRITEBYTECODE=1
+# 127.0.0.1 means that only this server can open the website.
+ExecStart=/usr/bin/gunicorn --bind 127.0.0.1:8321 --workers 1 --threads 8 --worker-tmp-dir /dev/shm "website:create_app()"
+Restart=always
+RestartSec=5
+MemoryMax=512M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,104 @@
+/* Orange always means that a version changed. Nothing else on the site is orange. */
+:root {
+  color-scheme: light dark;
+  --bg: #e9eaec; --card: #f8f8f9; --ink: #17191c; --soft: #50555c; --line: #c3c6cb;
+  --same: #8d939b; --changed: #ff5a14; --changed-text: #ad3300; --missing: #17191c; --on-changed: #17191c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141517; --card: #1e2023; --ink: #edeef0; --soft: #a9aeb6; --line: #3a3d42;
+    --same: #6d737b; --changed: #ff6a2a; --changed-text: #ff8a55; --missing: #edeef0;
+  }
+}
+* { box-sizing: border-box; min-width: 0; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+header, main, footer { max-width: 1120px; margin-inline: auto; padding-inline: max(20px, 3vw); }
+header { display: flex; flex-wrap: wrap; gap: 12px 32px; align-items: center; justify-content: space-between; padding-block: 16px; }
+nav { display: flex; flex-wrap: wrap; gap: 0 22px; }
+nav a { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink); text-decoration: none; }
+nav a:hover { text-decoration: underline; }
+nav .name { font-weight: 700; }
+main { padding-block: 24px 56px; }
+section { margin-top: 48px; }
+footer { padding-block: 20px 40px; border-top: 1px solid var(--line); color: var(--soft); font-size: 14px; }
+footer p { margin: 4px 0; }
+
+h1 { max-width: 22ch; margin: 0 0 16px; font-size: clamp(32px, 5vw, 52px); line-height: 1.08; letter-spacing: -.02em; text-wrap: balance; overflow-wrap: anywhere; }
+h2 { margin: 40px 0 10px; font-size: 22px; line-height: 1.25; }
+section > h2 { margin-top: 0; }
+h3 { margin: 0 0 6px; font-size: 16px; overflow-wrap: anywhere; }
+p, dd { max-width: 68ch; }
+a { color: inherit; text-underline-offset: 3px; }
+small { color: var(--soft); font-size: 14px; font-weight: 400; }
+code, pre { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: .9em; }
+code { overflow-wrap: anywhere; }
+pre { margin: 10px 0; padding: 14px 16px; overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+.lead { font-size: 18px; }
+.none { color: var(--soft); font-style: italic; }
+.notice { padding: 12px 16px; border: 2px solid var(--ink); border-radius: 6px; font-weight: 600; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 16px; top: 8px; padding: 10px; background: var(--card); z-index: 1; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+.search label { display: block; margin-bottom: 4px; font-size: 14px; color: var(--soft); }
+.search div { display: flex; }
+.search input { flex: 1; width: 230px; height: 44px; padding: 0 12px; font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--soft); border-right: 0; border-radius: 6px 0 0 6px; }
+.search input::placeholder { color: var(--soft); opacity: 1; }
+.search button { height: 44px; padding: 0 18px; font: inherit; font-weight: 600; color: var(--bg); background: var(--ink); border: 0; border-radius: 0 6px 6px 0; cursor: pointer; }
+header .search label { position: absolute; clip-path: inset(50%); }
+main .search { max-width: 640px; margin-block: 24px; }
+.search.big input, .search.big button { height: 56px; font-size: 18px; }
+
+ul, ol { margin: 0; padding: 0; list-style: none; }
+.how li { max-width: 68ch; margin-bottom: 10px; }
+.all { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 0 32px; margin-top: 20px; }
+.all li { padding: 14px 0; border-top: 1px solid var(--line); }
+.all p { margin: 0; }
+.tag { display: inline-block; margin: 0 2px 6px 0; padding: 4px 9px; font-size: 14px; line-height: 1.5; background: var(--card); border: 1px solid var(--line); border-radius: 5px; text-decoration: none; overflow-wrap: anywhere; }
+.tag:hover { border-color: var(--ink); }
+.tag.changed { background: var(--changed); border-color: var(--changed); color: var(--on-changed); font-weight: 600; }
+.tag.missing { border-style: dashed; border-color: var(--ink); text-decoration: line-through; }
+
+.changes li, .results li { padding: 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.changes p, .results p { margin: 2px 0; }
+.kind { margin-left: 8px; font-size: 14px; color: var(--soft); }
+.kind.changed { color: var(--changed-text); font-weight: 600; }
+.pages a { display: inline-block; padding: 10px 16px; margin-right: 8px; border: 1px solid var(--same); border-radius: 6px; text-decoration: none; }
+
+.verdict { max-width: 40ch; margin: 0 0 12px; font-size: 22px; line-height: 1.35; }
+.verdict.changed { color: var(--changed-text); font-weight: 600; }
+.facts { color: var(--soft); }
+.digest code { font-size: 1em; user-select: all; }
+.days { display: flex; flex-wrap: wrap; gap: 3px; }
+.days li { position: relative; width: 14px; height: 34px; border-radius: 2px; }
+.key { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0; font-size: 14px; color: var(--soft); }
+.key i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 2px; }
+.same { background: var(--same); }
+.days .changed, .key .changed { background: var(--changed); box-shadow: inset 0 4px var(--ink); }
+.days .missing, .key .missing { background: var(--missing); }
+.days .error, .key .error { border: 2px solid var(--same); }
+.days .gap, .key .gap { border: 1px dashed var(--same); }
+.days .waiting, .key .waiting { border: 1px solid var(--line); }
+
+table { width: 100%; border-collapse: collapse; font-size: 15px; }
+th { text-align: left; font-size: 14px; color: var(--soft); font-weight: 600; }
+th, td { padding: 10px 20px 10px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+time { white-space: nowrap; }
+dt { margin-top: 14px; font-weight: 600; }
+dd { margin: 2px 0 0; }
+
+@media (max-width: 760px) {
+  main { padding-top: 12px; }
+  nav { column-gap: 16px; }
+  header .search { width: 100%; }
+  thead { display: none; }
+  tr { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  td { display: grid; grid-template-columns: 90px 1fr; padding: 3px 0; border: 0; }
+  td::before { content: attr(data-label); color: var(--soft); }
+  .tag { padding: 9px 12px; }
+}
+@media print { header .search, .skip { display: none; } }

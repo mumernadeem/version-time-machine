@@ -6,7 +6,7 @@ Run it every day, and it builds a history that nobody can create later.
 A tag such as `postgres:16.16` is only a name. Its owner can point it to
 different content at any time. Each image also has a digest, a fingerprint of
 its exact content. This program saves the digest behind every tag, so you can
-see when the content changed.
+see when the content changed. A small website and an API show the result.
 
 It never downloads an image. It needs Python 3.9 or newer and nothing else.
 
@@ -45,6 +45,43 @@ One run with the included list takes about 5 to 10 minutes.
 
    This records twice a day, so one failed run does not lose a whole day.
 6. Look at `data/recorder.log` the next day.
+
+## The website and the API
+
+```sh
+python3 website.py             # then open http://127.0.0.1:8321
+```
+
+You can search an image or a digest, see the history of an image, and follow
+all changes in a list or in a feed reader. The page `/api` explains the API.
+
+The website only reads the files in `data/daily`. It never writes there, and
+the recorder does not need it. It notices new recordings by itself.
+
+To keep it running on an Ubuntu server, with the folder in
+`/root/version-time-machine`:
+
+```sh
+apt install gunicorn
+cp website.service /etc/systemd/system/version-time-machine.service
+systemctl daemon-reload
+systemctl enable --now version-time-machine
+curl http://127.0.0.1:8321/healthz        # must say: ok
+```
+
+After you change a file, run `systemctl restart version-time-machine`. If you
+changed `website.service`, run the `cp` and `daemon-reload` lines again first.
+To read the messages, run `journalctl -u version-time-machine`.
+
+Only the server itself can open this address. To see the website on your own
+computer, run this command there and open http://127.0.0.1:8321:
+
+```sh
+ssh -N -L 8321:127.0.0.1:8321 root@your-server
+```
+
+For the public, put a web server with HTTPS in front of it, such as Caddy, and
+set `VTM_URL` in `website.service` to the public address.
 
 ## Get a message when a recording fails
 
