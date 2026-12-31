@@ -1,0 +1,24 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: website
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mumernadeem/version-time-machine
+    targetRevision: release
+    path: deploy/website
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: website
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions:
+      - ServerSideApply=true
+      # On a new server, the monitoring app may not have added its own object types yet.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: -1
+      refresh: true
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}

@@ -1,0 +1,53 @@
+# Prometheus reads the numbers of the website, and it raises an alarm when a rule is true.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: website
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: website
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 60s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: website
+spec:
+  groups:
+    - name: website
+      rules:
+        - alert: WebsiteDown
+          expr: absent(up{job="website"} == 1)
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: The website does not answer.
+        - alert: WebsiteErrors
+          expr: sum(increase(vtm_answers_total{code="500"}[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: The website answered with an internal error. The reason is in its log.
+        - alert: RecordingLate
+          expr: time() - max(vtm_last_recording_timestamp_seconds) > 26 * 3600
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: No new recording for more than 26 hours. Look at data/recorder.log on the server.
+        - alert: RecordingWithManyErrors
+          expr: >-
+            max(vtm_last_recording_checks{result="error"})
+            > 0.05 * sum(max by (result) (vtm_last_recording_checks))
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: More than 5% of the checks failed in the newest recording.
+        - alert: RecordingDamaged
+          expr: max(vtm_damaged_files) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: A saved recording cannot be read. The log of the website names the file.

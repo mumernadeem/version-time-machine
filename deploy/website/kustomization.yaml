@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: website
+resources:
+  - website.yaml
+  - monitoring.yaml
+configMapGenerator:
+  - name: website-dashboard
+    files:
+      - dashboard.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+images:
+  - name: website
+    newName: ghcr.io/mumernadeem/version-time-machine
+    # .github/release.sh writes the real digest into the branch "release".
+    digest: sha256:941c1f4e537d3c8450c9efe844674b9f60ba382b94c94bca337e6b05b629ba1c
