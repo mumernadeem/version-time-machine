@@ -1,6 +1,7 @@
 #!/bin/sh
-# Lets the pods of Kubernetes through the firewall of an Oracle server, and keeps the ports of
-# Kubernetes closed for everybody else. K3s runs this before every start. It is safe to repeat.
+# Lets Kubernetes through the firewall of an Oracle server: the pods, and the other servers of the
+# cluster, which come through Tailscale. The ports of Kubernetes stay closed for everybody else.
+# K3s runs this before every start. It is safe to repeat.
 #   firewall.sh           add the rules
 #   firewall.sh remove    take them away
 #
@@ -25,16 +26,24 @@ if [ "${1:-}" = remove ]; then
     exit 0
 fi
 
+# K3s needs the address of Tailscale. If it is not there yet, stop. K3s tries again in 5 seconds.
+ip -4 address show dev tailscale0 | grep -q inet || { echo "Tailscale is not ready."; exit 1; }
+
 # With --noflush, only the chains that are named here are replaced, all at once.
 iptables-restore -w 30 --noflush <<RULES
 *filter
 :VTM-IN - [0:0]
 :VTM-FWD - [0:0]
 -A VTM-IN -i lo -j RETURN
+-A VTM-IN -i tailscale0 -p tcp -m multiport --dports 6443,9100,10250 -j ACCEPT
+-A VTM-IN -i tailscale0 -p udp --dport 8472 -j ACCEPT
 -A VTM-IN -i cni0 -s $PODS -j ACCEPT
+-A VTM-IN -i flannel.1 -s $PODS -j ACCEPT
 -A VTM-IN -s $PODS -j DROP
 -A VTM-IN -p tcp -m multiport --dports 6443,9100,10250 -j DROP
+-A VTM-IN -p udp --dport 8472 -j DROP
 -A VTM-FWD -i cni0 -s $PODS -j ACCEPT
+-A VTM-FWD -i flannel.1 -o cni0 -s $PODS -j ACCEPT
 -A VTM-FWD -o cni0 -d $PODS -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 COMMIT
 *raw
@@ -45,6 +54,10 @@ COMMIT
 -A VTM-RAW -p tcp -m addrtype --dst-type LOCAL -m multiport --dports 6443,9100,10250 -j RETURN
 -A VTM-RAW -p tcp ! --syn -m addrtype --dst-type LOCAL -j RETURN
 -A VTM-RAW -m addrtype --dst-type LOCAL -j DROP
+-A VTM-RAW -d 100.100.100.100/32 -p udp --dport 53 -j RETURN
+-A VTM-RAW -d 100.100.100.100/32 -p tcp --dport 53 -j RETURN
+-A VTM-RAW -d 100.64.0.0/10 -p tcp -m multiport --dports 6443,9100,10250 -j RETURN
+-A VTM-RAW -d 100.64.0.0/10 -j DROP
 -A VTM-RAW -d 172.16.0.0/12 -j DROP
 -A VTM-RAW -d 192.168.0.0/16 -j DROP
 COMMIT
@@ -56,6 +69,7 @@ RULES
 #   only the name server.
 # - The server itself: pods need the three ports of Kubernetes and may answer the server ("! --syn").
 #   All other programs, such as a desktop or a database, stay closed for them.
+# - 100.x.x.x: the other computers in Tailscale. The same three ports, and the name server of Tailscale.
 # - 172.16.x.x and 192.168.x.x: the containers of Docker.
 
 # Our rules must come before the last rule of Oracle, which refuses everything.

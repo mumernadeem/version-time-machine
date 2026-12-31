@@ -70,38 +70,89 @@ visitor  <-  website  <-  Kubernetes (K3s)  <-  Argo CD follows this branch
 
 - `deploy/website/`: the website, its alarm rules and its Grafana dashboard
 - `deploy/apps/`: what Argo CD installs: the website, and Prometheus with Grafana
-- `setup/server.yml`: sets up a server with Ansible
+- `setup/`: sets up the main server, and more servers if you have them, with
+  Ansible
 - `.github/`: the tests, the release, and a test that rebuilds everything on a
-  new server after each release
+  new server after each release and adds a second one
 
 The recorder does not run in Kubernetes. It keeps its own schedule, so the
 history grows even when Kubernetes or the website is broken. The website reads
 the recordings from GitHub and looks for new ones every 2 minutes.
 
-### Set up a server
+### Set up the main server
 
-You need Ubuntu 24.04 on an ARM processor, 4 GB of free memory and 10 GB of
-free disk. The server can also do other work. Ports 80 and 443 are not used.
-On GitHub, the newest run of "Release" must be green. If it is red, open it and
-read the error message. It says what to do.
+You need Ubuntu 24.04 on an ARM processor, 4 GB of free memory, 10 GB of free
+disk, and [Tailscale](https://tailscale.com). The server can also do other
+work. Ports 80 and 443 are not used. On GitHub, the newest run of "Release"
+must be green. If it is red, open it and read the error message. It says what
+to do.
 
 ```sh
-cd ~/version-time-machine
-sh setup/check.sh                          # is there room? changes nothing
+git clone https://github.com/mumernadeem/version-time-machine && cd version-time-machine
+sh setup/check.sh server                   # is there room? changes nothing
 apt install --no-install-recommends ansible-core
-ansible-playbook setup/server.yml          # about 10 minutes
+ansible-playbook setup/server.yml -e region=fra
 ```
 
-You can run the last command again at any time. Nothing releases a change in
-`setup/` by itself. After you pushed one, run this on the server:
+The last command takes some minutes. You can run it again at any time. Nothing
+releases a change in `setup/` by itself. After you pushed one, run
+`git pull --rebase origin main` in this folder on every server, and then the
+last command again.
 
-```sh
-cd ~/version-time-machine && git pull --rebase origin main && ansible-playbook setup/server.yml
-```
+### Add another server
+
+All servers must be in the same Tailscale network and reach each other
+directly. Put servers that belong together in one place, because Kubernetes
+between continents is slow.
+
+1. Get the folder on the new server:
+
+   ```sh
+   git clone https://github.com/mumernadeem/version-time-machine && cd version-time-machine
+   ```
+
+   On the server with the recorder, the folder is already there:
+
+   ```sh
+   cd ~/version-time-machine && git pull --rebase origin main
+   ```
+
+2. Copy the password for workers from the main server. Run this on your own
+   computer. It does not show the password:
+
+   ```sh
+   ssh root@main-server cat /var/lib/rancher/k3s/server/agent-token | ssh root@new-server "umask 077; mkdir -p -m 755 /etc/rancher/k3s; cat > /etc/rancher/k3s/token"
+   ```
+
+3. Check the new server, with the Tailscale address of the main server:
+
+   ```sh
+   sh setup/check.sh agent 100.x.y.z
+   apt install --no-install-recommends ansible-core
+   ```
+
+4. Run **one** of these commands:
+
+   ```sh
+   # a normal server
+   ansible-playbook setup/worker.yml -e main=100.x.y.z -e region=fra
+   # a server with other big programs: Kubernetes leaves them 20 GB of memory
+   ansible-playbook setup/worker.yml -e main=100.x.y.z -e region=fra -e reserve=20Gi
+   # a server that is far away: only programs that ask for it run there
+   ansible-playbook setup/worker.yml -e main=100.x.y.z -e region=sg -e away=true
+   ```
+
+`away` counts only when a server joins for the first time. To add it later, run
+`k3s kubectl taint node NAME region=sg:NoSchedule --overwrite` on the main
+server.
+
+If the main server is off, the programs on the workers go on, but nothing new
+starts and nothing is repaired.
 
 ### Open it
 
-Nothing is open to the internet. Run one of these on your own computer:
+Nothing is open to the internet. Run one of these on your own computer, with the
+main server as `your-server`:
 
 | What | Command | Then open |
 | --- | --- | --- |
@@ -135,13 +186,15 @@ read the list, the server keeps the old files and reports a failed run. Run
 ### Remove it
 
 ```sh
-k3s-uninstall.sh
+k3s-uninstall.sh                           # on a worker: k3s-agent-uninstall.sh
 vtm-firewall remove
-rm -r /etc/systemd/system/k3s.service.d /usr/local/sbin/vtm-firewall /etc/sysctl.d/90-version-time-machine.conf /usr/local/lib/k3s-install.sh
+rm -r /etc/systemd/system/k3s*.service.d /usr/local/sbin/vtm-firewall /etc/sysctl.d/90-version-time-machine.conf /usr/local/lib/k3s-install.sh
 ```
 
 This deletes everything in Kubernetes, also the numbers in Prometheus. The
 recordings and the recorder stay.
+
+After you removed a worker, run `k3s kubectl delete node NAME` on the main server.
 
 ## The website without Kubernetes
 

@@ -29,6 +29,11 @@ jobs:
           persist-credentials: false
       - name: Test the programs
         run: python3 -W error::ResourceWarning -m unittest
+      - name: Check the server files with the Ansible version of Ubuntu 24.04
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends ansible-core
+          /usr/bin/ansible-playbook --syntax-check setup/server.yml setup/worker.yml
       - name: Check the Kubernetes files
         run: sh .github/check.sh
 

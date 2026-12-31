@@ -1,0 +1,68 @@
+# Adds this server to the cluster of the main server. Run it on the worker as root:
+#   ansible-playbook setup/worker.yml -e main=100.x.y.z -e region=sg
+#
+#   main     the Tailscale address of the main server
+#   region   a short name of the place, used as the label "region"
+#   away     true: only programs that ask for this server run here. For a server that is far away.
+#            It counts only when the server joins for the first time
+#   reserve  memory that Kubernetes must leave to the other programs here, for example 20Gi
+#
+# The password must already be in /etc/rancher/k3s/token. README.md shows how to copy it.
+- name: Add this server as a worker
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  force_handlers: true
+  vars:
+    region: none
+    away: false
+    reserve: 256Mi
+    node_ip: "{{ (tailscale.stdout | from_json)[0].addr_info[0].local }}"
+    k3s_role: agent
+    k3s_service: k3s-agent
+    k3s_config:
+      server: https://{{ main }}:6443
+      token: "{{ lookup('ansible.builtin.file', '/etc/rancher/k3s/token') }}"
+      node-label: ["region={{ region }}"]
+      node-taint: "{{ ['region=' + region + ':NoSchedule'] if away | bool else [] }}"
+      kubelet-arg: ["system-reserved=memory={{ reserve }}"]
+
+  handlers:
+    - name: Restart K3s
+      ansible.builtin.systemd_service:
+        name: "{{ k3s_service }}"
+        state: restarted
+        daemon_reload: true
+        no_block: true
+      when: "('/etc/systemd/system/' + k3s_service + '.service') is exists"
+
+  tasks:
+    - name: Check the settings
+      ansible.builtin.assert:
+        that:
+          - main is defined
+          - lookup('ansible.builtin.file', '/etc/rancher/k3s/token', errors='ignore') is match('K10[0-9a-f]{64}::node:.+')
+        fail_msg: >-
+          Give the address of the main server with -e main=100.x.y.z. If you did, the password in
+          /etc/rancher/k3s/token is missing or wrong. Copy it again from the main server, see README.md.
+
+    - name: Check that the main server answers
+      ansible.builtin.wait_for:
+        host: "{{ main }}"
+        port: 6443
+        timeout: 15
+
+    - name: Install K3s
+      ansible.builtin.import_tasks: k3s.yml
+
+    - name: Wait until this server has joined
+      ansible.builtin.shell: systemctl is-active k3s-agent || { journalctl -u k3s-agent -n 8 --no-pager -o cat; exit 1; }
+      register: agent
+      until: agent.rc == 0
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Show how to go on
+      ansible.builtin.debug:
+        msg: "Now run on the main server: k3s kubectl get nodes -o wide"

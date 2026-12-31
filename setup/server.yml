@@ -1,128 +1,54 @@
-# Puts Kubernetes (K3s) and Argo CD on this server. Argo CD then brings the website, Prometheus and
-# Grafana by itself. Run it on the server as root. You can run it again at any time:
-#   ansible-playbook setup/server.yml
+# Makes this server the main server: Kubernetes (K3s) and Argo CD. Argo CD then brings the website,
+# Prometheus and Grafana by itself. Other servers can join later, see worker.yml.
+# Run it on the server as root. You can run it again at any time:
+#   ansible-playbook setup/server.yml -e region=fra
 #
 # It does not touch the recorder, its schedule or the recordings.
-- name: Set up Kubernetes on this server
+- name: Set up the main server
   hosts: localhost
   connection: local
   gather_facts: false
   force_handlers: true
   vars:
-    k3s_url: https://github.com/k3s-io/k3s/releases/download/v1.37.4%2Bk3s1/k3s-arm64
-    k3s_checksum: sha256:01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0
-    k3s_installer_url: https://raw.githubusercontent.com/k3s-io/k3s/v1.37.4%2Bk3s1/install.sh
-    k3s_installer_checksum: sha256:ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b
+    region: none  # a short name of the place, used as the label "region"
+    node_ip: "{{ (tailscale.stdout | from_json)[0].addr_info[0].local }}"
+    k3s_role: server
+    k3s_service: k3s
+    k3s_config:
+      bind-address: "{{ node_ip }}"
+      advertise-address: "{{ node_ip }}"
+      node-label: ["region={{ region }}"]
+      # Workers get their own password. With the main one, a worker could take over the cluster.
+      agent-token-file: /etc/rancher/k3s/agent-token
+      # Leave ports 80 and 443 to the programs that already use them.
+      disable: [traefik, servicelb, gateway-api-crd]
 
   handlers:
     - name: Restart K3s
       ansible.builtin.systemd_service:
-        name: k3s
+        name: "{{ k3s_service }}"
         state: restarted
         daemon_reload: true
-      when: "'/etc/systemd/system/k3s.service' is exists"
+      when: "('/etc/systemd/system/' + k3s_service + '.service') is exists"
 
   tasks:
-    - name: Check that there is room, before the first installation
-      ansible.builtin.command: sh {{ playbook_dir }}/check.sh
-      args:
-        creates: /usr/local/bin/k3s
-      changed_when: false
-
     - name: Check that GitHub has made a release
       ansible.builtin.command: git ls-remote --exit-code --heads https://github.com/mumernadeem/version-time-machine release
       changed_when: false
 
-    # ----- the server -----
-
-    - name: Read how many files one user may watch
-      ansible.builtin.command: sysctl -n fs.inotify.max_user_instances
-      register: watchers
-      changed_when: false
-
-    - name: Allow more, because Kubernetes watches many files
+    - name: Make a password for workers
       ansible.builtin.shell: |
-        echo "fs.inotify.max_user_instances = 1024" > /etc/sysctl.d/90-version-time-machine.conf
-        sysctl -p /etc/sysctl.d/90-version-time-machine.conf
-      when: watchers.stdout | int < 1024
-
-    - name: Make the folders for the settings
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: directory
-        mode: "0755"
-      loop:
-        - /etc/rancher/k3s
-        - /etc/systemd/system/k3s.service.d
-
-    - name: Copy the firewall rules
-      ansible.builtin.copy:
-        src: firewall.sh
-        dest: /usr/local/sbin/vtm-firewall
-        mode: "0755"
-      notify: Restart K3s
-
-    - name: Add the firewall rules before every start of K3s
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/k3s.service.d/firewall.conf
-        mode: "0644"
-        content: |
-          [Service]
-          ExecStartPre=/usr/local/sbin/vtm-firewall
-      notify: Restart K3s
-
-    # ----- Kubernetes -----
-
-    - name: Write the settings of K3s
-      ansible.builtin.copy:
-        dest: /etc/rancher/k3s/config.yaml
-        mode: "0600"
-        content: |
-          # Leave ports 80 and 443 to the programs that already use them.
-          disable:
-            - traefik
-            - servicelb
-            - gateway-api-crd
-          # One server needs no tunnel between servers, and so no open port for it.
-          flannel-backend: host-gw
-      notify: Restart K3s
-
-    - name: Download K3s
-      ansible.builtin.get_url:
-        url: "{{ k3s_url }}"
-        checksum: "{{ k3s_checksum }}"
-        dest: /usr/local/bin/k3s
-        mode: "0755"
-        timeout: 120
-      notify: Restart K3s
-
-    - name: Download the installer of K3s
-      ansible.builtin.get_url:
-        url: "{{ k3s_installer_url }}"
-        checksum: "{{ k3s_installer_checksum }}"
-        dest: /usr/local/lib/k3s-install.sh
-        mode: "0644"
-        timeout: 60
-
-    - name: Create the K3s service, but do not start it yet
-      ansible.builtin.command: sh /usr/local/lib/k3s-install.sh
+        umask 077
+        mkdir -p -m 755 /etc/rancher /etc/rancher/k3s
+        openssl rand -hex 32 > /etc/rancher/k3s/agent-token
       args:
-        creates: /etc/systemd/system/k3s.service
-      environment:
-        INSTALL_K3S_SKIP_DOWNLOAD: "true"
-        INSTALL_K3S_SKIP_START: "true"
+        creates: /etc/rancher/k3s/agent-token
 
-    - name: Start K3s now if something changed
-      ansible.builtin.meta: flush_handlers
-
-    - name: Make sure that K3s runs, also after a restart of the server
-      ansible.builtin.systemd_service:
-        name: k3s
-        state: started
-        enabled: true
+    - name: Install K3s
+      ansible.builtin.import_tasks: k3s.yml
 
     - name: Wait for Kubernetes
-      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node --all --timeout=10s
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node -l node-role.kubernetes.io/control-plane --timeout=10s
       register: node
       until: node.rc == 0
       retries: 30
