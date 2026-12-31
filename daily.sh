@@ -1,0 +1,27 @@
+#!/bin/sh
+# Run one recording, then save the new file in Git. Cron calls this script.
+set -u
+cd "$(dirname "$0")" || exit 1
+mkdir -p data
+
+# Never run two recordings at the same time.
+exec 9>data/lock
+if ! flock -n 9; then
+    echo "Another recording is still running."
+    exit 1
+fi
+
+python3 recorder.py run
+result=$?
+
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git add data/daily
+    if ! git diff --cached --quiet -- data/daily; then
+        git commit -q -m "Recording $(date -u +%Y-%m-%dT%H:%MZ)" -- data/daily || result=1
+    fi
+    # Upload only when a remote copy has been set up.
+    if git remote get-url origin >/dev/null 2>&1; then
+        git push -q origin HEAD || result=1
+    fi
+fi
+exit $result

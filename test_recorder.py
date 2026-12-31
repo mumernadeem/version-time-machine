@@ -1,0 +1,147 @@
+"""Tests against a small fake registry on this computer. Run: python3 -m unittest"""
+import contextlib
+import io
+import pathlib
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import recorder
+
+A, B = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+
+class FakeRegistry(BaseHTTPRequestHandler):
+    tags, fail_next, seen = {}, [], []
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, headers=(), body=b""):
+        self.send_response(code)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200, body=b'{"token": "free"}')
+
+    def do_HEAD(self):
+        auth = self.headers.get("Authorization")
+        self.seen.append((self.path, auth))
+        if self.path.startswith("/moved/"):
+            return self.reply(200, [("Docker-Content-Digest", A)])
+        if auth != "Bearer free":
+            realm = f"http://127.0.0.1:{self.server.server_port}/token"
+            return self.reply(401, [("WWW-Authenticate", f'Bearer realm="{realm}",service="s",scope="x"')])
+        if self.fail_next:
+            return self.reply(self.fail_next.pop(0), [("Retry-After", "0")])
+        tag = self.path.rsplit("/", 1)[1]
+        if tag == "redirect":
+            return self.reply(307, [("Location", f"http://127.0.0.1:{self.server.server_port}/moved/x")])
+        if tag not in self.tags:
+            return self.reply(404)
+        self.reply(200, [("Docker-Content-Digest", self.tags[tag])])
+
+
+class RecorderTest(unittest.TestCase):
+    def setUp(self):
+        FakeRegistry.tags, FakeRegistry.fail_next, FakeRegistry.seen = {"1.0.0": A}, [], []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeRegistry)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.host = f"127.0.0.1:{self.server.server_port}"
+        self.temp = tempfile.TemporaryDirectory()
+        self.folder = pathlib.Path(self.temp.name)
+        self.list = self.folder / "images.txt"
+        self.use("1.0.0")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp.cleanup()
+
+    def use(self, *tags):
+        self.list.write_text("# comment\n" + "\n".join(f"{self.host}/app:{t}" for t in tags), encoding="utf-8")
+
+    def run_once(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(recorder.time, "sleep"):
+            return recorder.main(["run", "--images", str(self.list), "--data", str(self.folder / "data"), "--delay", "0"])
+
+    def rows(self):
+        with contextlib.closing(recorder.open_database(self.folder / "data")) as db:
+            return db.execute("SELECT status, digest FROM checks ORDER BY rowid").fetchall()
+
+    def changes(self):
+        with contextlib.closing(recorder.open_database(self.folder / "data")) as db:
+            return [(c["old"], c["new"]) for c in recorder.find_changes(db)]
+
+    def test_same_content_is_not_a_change(self):
+        self.assertEqual([self.run_once(), self.run_once()], [0, 0])
+        self.assertEqual(self.rows(), [("found", A)] * 2)
+        self.assertEqual(self.changes(), [])
+
+    def test_new_content_is_a_change(self):
+        self.run_once()
+        FakeRegistry.tags["1.0.0"] = B
+        self.run_once()
+        self.assertEqual(self.changes(), [(A, B)])
+
+    def test_removed_and_returned_tag(self):
+        self.run_once()
+        del FakeRegistry.tags["1.0.0"]
+        self.run_once()
+        FakeRegistry.tags["1.0.0"] = A
+        self.run_once()
+        self.assertEqual(self.changes(), [(A, "missing"), ("missing", A)])
+
+    def test_errors_are_reported_but_never_become_changes(self):
+        self.run_once()
+        FakeRegistry.fail_next = [500] * 4
+        self.assertEqual(self.run_once(), 1)
+        self.run_once()
+        self.assertEqual([r[0] for r in self.rows()], ["found", "error", "found"])
+        self.assertEqual(self.changes(), [])
+
+    def test_short_problem_is_retried(self):
+        FakeRegistry.fail_next = [429, 503]
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual(self.rows(), [("found", A)])
+
+    def test_redirect_keeps_head_and_drops_token(self):
+        self.use("redirect")
+        self.run_once()
+        self.assertEqual(self.rows(), [("found", A)])
+        self.assertEqual(FakeRegistry.seen[-1], ("/moved/x", None))
+
+    def test_invalid_digest_is_an_error(self):
+        FakeRegistry.tags["1.0.0"] = "nonsense"
+        self.run_once()
+        self.assertEqual(self.rows(), [("error", None)])
+
+    def test_each_run_has_its_own_file(self):
+        with mock.patch.object(recorder, "now", side_effect=[f"2027-01-02T00:00:0{i}Z" for i in range(6)]):
+            self.run_once()
+            self.run_once()
+        files = sorted((self.folder / "data" / "daily").glob("*.csv"))
+        self.assertEqual(len(files), 2)
+        self.assertIn(A, files[0].read_text(encoding="utf-8"))
+
+    def test_bad_line_in_list_stops_with_a_clear_message(self):
+        self.list.write_text("postgres\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as stop:
+            recorder.read_images(self.list)
+        self.assertIn("line 1: postgres", str(stop.exception))
+
+    def test_unsafe_token_address_is_refused(self):
+        with self.assertRaises(ValueError):
+            recorder.get_token('Bearer realm="http://evil.example/token",service="s"')
+
+
+if __name__ == "__main__":
+    unittest.main()
