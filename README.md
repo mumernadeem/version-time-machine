@@ -94,7 +94,9 @@ apt install --no-install-recommends ansible-core
 ansible-playbook setup/server.yml -e region=fra
 ```
 
-The last command takes some minutes. You can run it again at any time. Nothing
+If the server has other big programs, add for example `-e reserve=14Gi` to the
+last command. Kubernetes then leaves them this much memory. The command takes
+some minutes. You can run it again at any time. Nothing
 releases a change in `setup/` by itself. After you pushed one, run
 `git pull --rebase origin main` in this folder on every server, and then the
 last command again.

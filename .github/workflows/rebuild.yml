@@ -83,4 +83,7 @@ jobs:
           sudo k3s kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp | tail -n 40 || true
           sudo k3s kubectl -n argocd get applications -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.status.operationState.message}{" "}{.status.conditions}{"\n"}{end}' || true
           sudo k3s kubectl -n website logs deployment/website --all-containers --tail=30 || true
-          sudo iptables -S; sudo ip -d link show flannel.1; sudo ss -ltnp; free -m; df -h /
+          sudo iptables -S || true
+          sudo ip link show flannel.1 || true
+          sudo ss -ltnp || true
+          free -m; df -h /

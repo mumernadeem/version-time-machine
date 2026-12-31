@@ -3,6 +3,9 @@
 # Run it on the server as root. You can run it again at any time:
 #   ansible-playbook setup/server.yml -e region=fra
 #
+#   region   a short name of the place, used as the label "region"
+#   reserve  memory that Kubernetes must leave to the other programs here, for example 14Gi
+#
 # It does not touch the recorder, its schedule or the recordings.
 - name: Set up the main server
   hosts: localhost
@@ -10,7 +13,8 @@
   gather_facts: false
   force_handlers: true
   vars:
-    region: none  # a short name of the place, used as the label "region"
+    region: none
+    reserve: 256Mi
     node_ip: "{{ (tailscale.stdout | from_json)[0].addr_info[0].local }}"
     k3s_role: server
     k3s_service: k3s
@@ -18,6 +22,7 @@
       bind-address: "{{ node_ip }}"
       advertise-address: "{{ node_ip }}"
       node-label: ["region={{ region }}"]
+      kubelet-arg: ["system-reserved=memory={{ reserve }}"]
       # Workers get their own password. With the main one, a worker could take over the cluster.
       agent-token-file: /etc/rancher/k3s/agent-token
       # Leave ports 80 and 443 to the programs that already use them.
