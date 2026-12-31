@@ -126,7 +126,7 @@ class WebsiteTest(unittest.TestCase):
                       self.get("/image/" + OLD)[2])
         self.assertIn("The tag was removed 1 time since 1 Jan 2027. It did not exist in the last", self.get("/image/" + APP)[2])
         self.assertEqual(self.json("/api/v1/changes")[1]["changes"][0]["kind"], "appeared")
-        self.assertIn("3 of 4 exact versions changed", self.get("/")[2])
+        self.assertIn("1 of 2 versions changed", self.get("/")[2])
 
     def test_gaps_and_errors_are_shown(self):
         _, answer = self.json("/api/v1/images/postgres:16.4")
@@ -147,6 +147,7 @@ class WebsiteTest(unittest.TestCase):
         self.assertFalse(answer["still_checked"])
         self.assertEqual(answer["days_without_answer"], ["2027-01-03"])
         self.assertIn("We no longer check this version.", self.get("/image/" + OLD)[2])
+        self.assertIn("(no longer checked)", self.get("/")[2])
 
     def test_image_with_errors_only(self):
         self.record("2027-01-06T01:17:00Z", {"quay.io/a/b:1": "error"})
@@ -348,7 +349,7 @@ class WebsiteTest(unittest.TestCase):
         for path in list((self.data / "daily").glob("*.csv"))[1:]:
             path.unlink()
         self.start(datetime(2027, 1, 1, 9, 0, tzinfo=timezone.utc))
-        self.assertIn("None of 3 exact versions has changed since 1 Jan 2027", self.get("/")[2])
+        self.assertIn("None of 3 versions has changed since 1 Jan 2027", self.get("/")[2])
         self.assertIn("Checked once, on 1 Jan 2027", self.get("/image/" + PG)[2])
         self.assertIn("No changes found yet", self.get("/changes")[2])
 

@@ -171,7 +171,7 @@ def page(title, body, site, code="200 OK", search=True):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}{name}</title>
-<meta name="description" content="A public record of what container image versions really contain, checked twice a day.">
+<meta name="description" content="A public record of which content popular container image versions point to, checked twice a day.">
 <link rel="stylesheet" href="{style}">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="alternate" type="application/atom+xml" title="Changes" href="/changes.atom">
@@ -183,7 +183,7 @@ def page(title, body, site, code="200 OK", search=True):
 <main id="main">
 {late}{body}
 </main>
-<footer><p>{status}</p>
+<footer><p>{status} <a href="{source}/tree/main/reports">Read the reports</a></p>
 <p>Free and open source. Not connected with Docker, GitHub, Quay or the Kubernetes project.</p></footer>
 </body>
 </html>
@@ -222,10 +222,11 @@ class Site:
         if not h.recordings:
             return page(NAME, Safe(
                 "<h1>Nothing has been recorded yet</h1><p>The first recording will appear here.</p>"), self)
-        changed = sum(i.changed for i in h.images.values())
+        now = [i for i in h.images.values() if i.watched]  # without versions that left the list
+        changed = sum(i.changed for i in now)
         since = show_day(h.recordings[0])
-        title = (f"{changed:,} of {len(h.images):,} exact versions changed since {since}" if changed
-                 else f"None of {len(h.images):,} exact versions has changed since {since}")
+        title = (f"{changed:,} of {len(now):,} versions changed since {since}" if changed
+                 else f"None of {len(now):,} versions has changed since {since}")
         recent = (fill('<section><h2>Newest changes</h2>{list}<p><a href="/changes">See every change</a></p></section>',
                        list=change_list(h, h.changes[:5])) if h.changes else Safe(""))
         rows = [fill('<li><h3>{name} <small>{registry}</small></h3><p>{tags}</p></li>',
@@ -241,19 +242,21 @@ behind it at any time. We write down what is behind {count} names twice a day, s
 <p>Orange means that the content changed or the tag was removed. Choose a version to see its history.</p>
 <ul class="all">{rows}</ul></section>
 <section class="how"><h2>How to read this</h2>
-<ul><li><strong>A change is not an attack.</strong> Most changes are normal rebuilds, for example with security fixes.</li>
+<ul><li><strong>A change alone does not mean an attack.</strong> Most changes are normal rebuilds, for example with
+security fixes. We cannot see why something changed.</li>
 <li><strong>Times are a range.</strong> We know only that the content changed between two checks.</li>
 <li><strong>A digest is a fingerprint.</strong> It covers the content for all processor types, so a change for one of
 them changes the digest.</li>
 <li><strong>Gaps stay visible.</strong> If a check failed or a day is missing, we say so. We never guess.</li></ul></section>""",
-                    title=title, count=f"{sum(i.watched for i in h.images.values()):,}", form=search_form(big=True), recent=recent, rows=join(rows))
+                    title=title, count=f"{len(now):,}", form=search_form(big=True), recent=recent, rows=join(rows))
         return page(NAME, body, self, search=False)
 
     def tag_link(self, image):
         state = "changed" if image.changed else "missing" if image.status == "missing" else ""
         note = {"changed": ", changed", "missing": ", does not exist"}.get(state, "")
-        return fill('<a class="tag {state}" href="{url}">{tag}<span class="hidden">{note}</span></a> ',
-                    state=state, url=image_url(image.name), tag=image.tag, note=note)
+        return fill('<a class="tag {state}" href="{url}">{tag}{old}<span class="hidden">{note}</span></a> ',
+                    state=state, url=image_url(image.name), tag=image.tag, note=note,
+                    old="" if image.watched else " (no longer checked)")
 
     def search(self, query):
         text = self.history.clean(query.get("q", "")[:MAX_PASTE])[:MAX_QUERY]
@@ -329,7 +332,7 @@ them changes the digest.</li>
 <tbody>{rows}</tbody></table>
 {note}""", rows=join(rows), note=Safe(
             "<p>Each change happened between the “last seen” time of one row and the “first seen” time of the row above. "
-            "A change is not an attack. Most are normal rebuilds.</p>") if image.changes else "") if rows else ""
+            "A change alone does not mean an attack. Most are normal rebuilds.</p>") if image.changes else "") if rows else ""
         others = [i for i in self.history.repositories()[f"{image.registry}/{image.repository}"] if i is not image]
         body = fill("""<h1>{name}</h1>
 <p class="verdict {state}">{verdict}</p>
@@ -388,7 +391,7 @@ them changes the digest.</li>
         newer = fill('<a href="/changes?page={n}">Newer</a> ', n=number - 1) if number > 1 else ""
         older = (fill('<a href="/changes?page={n}">Older</a>', n=number + 1)
                  if len(h.changes) > start + PAGE_SIZE else "")
-        body = fill('<h1>{title}</h1><p>A change is not an attack. Most are normal rebuilds. '
+        body = fill('<h1>{title}</h1><p>A change alone does not mean an attack. Most are normal rebuilds. '
                     'Follow this list in a feed reader: <a href="/changes.atom">Atom feed</a>.</p>'
                     '{content}<p class="pages">{newer}{older}</p>',
                     title=many(len(h.changes), "change") + " found" if h.changes else "No changes found yet",
@@ -402,7 +405,7 @@ them changes the digest.</li>
         most = max(PAGE_SIZE, sum(c["noticed"] > week for c in self.history.changes))
         entries = join(fill("""<entry><id>{id}</id><title>{name}: {kind}</title><updated>{time}</updated>
 <link href="{url}"/><content type="text">Between {before} and {time}. Old: {old}. New: {new}. \
-A change is not an attack. Most changes are normal rebuilds.</content></entry>
+A change alone does not mean an attack. Most changes are normal rebuilds.</content></entry>
 """, id=uuid.uuid5(FEED_ID, c["image"] + " " + c["noticed"]).urn, name=self.history.images[c["image"]].short,
                             kind=change_label(c).lower(), time=c["noticed"], before=c["last_seen"],
                             url=self.url + image_url(c["image"]), old=c["old_digest"] or "no such tag",

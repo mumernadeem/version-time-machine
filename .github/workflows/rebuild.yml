@@ -70,6 +70,26 @@ jobs:
           connect 10.43.0.1 443   # the Kubernetes API must be open
           if connect 10.42.0.1 5901; then echo "::error::The port is open for pods."; exit 1; fi
 
+      - name: Open the website from outside
+        run: |
+          # A small second network plays the internet. This server gets no real certificate, because
+          # the name points to the real one. So test the way through the firewall and the redirect.
+          sudo ip netns add internet
+          sudo ip link add door type veth peer name out netns internet
+          sudo ip address add 198.51.100.1/24 dev door
+          sudo ip link set door up
+          sudo ip -n internet address add 198.51.100.2/24 dev out
+          sudo ip -n internet link set out up
+          sudo ip netns exec internet curl -sS --max-time 10 --retry 5 --retry-all-errors -D - -o /dev/null \
+            -H 'Host: version-time-machine.duckdns.org' http://198.51.100.1/ | tee answer.txt
+          grep -qi '^location: https://version-time-machine.duckdns.org/' answer.txt
+          sudo ip netns exec internet bash -c 'timeout 5 bash -c "</dev/tcp/198.51.100.1/443"'
+          for port in 6443 9100 10250; do
+            if sudo ip netns exec internet timeout 5 bash -c "</dev/tcp/198.51.100.1/$port" 2>/dev/null; then
+              echo "::error::Port $port is open to the internet."; exit 1
+            fi
+          done
+
       - name: Add a second server
         run: sudo sh .github/test-worker.sh
 

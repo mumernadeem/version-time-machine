@@ -5,7 +5,8 @@
 # The addresses are the Tailscale addresses of the other servers. It tests the way to them.
 role=${1:-server}
 [ $# -eq 0 ] || shift
-if [ "$role" = server ]; then need=4096; else need=1024; fi
+# The main server also opens ports 80 and 443 for the website.
+if [ "$role" = server ]; then need=4096 web="80 443"; else need=1024 web=; fi
 problems=0
 bad() { echo "  PROBLEM: $1"; problems=$((problems + 1)); }
 title() { echo; echo "== $1"; }
@@ -46,7 +47,7 @@ done
 
 title "Ports that Kubernetes needs"
 used=0
-for port in 6443 6444 9100 10010 10248 10249 10250 10256 10257 10258 10259; do
+for port in $web 6443 6444 9100 10010 10248 10249 10250 10256 10257 10258 10259; do
     line=$(ss -Hltnp "sport = :$port" | head -n 1)
     if [ -n "$line" ]; then
         bad "port $port is used: $line"

@@ -1,7 +1,12 @@
 # Version time machine
 
 This program records which content popular container image versions point to.
-Run it every day, and it builds a history that nobody can create later.
+Run it every day, and it builds a history. For most images outside Docker's
+official ones, this is hard or impossible to create later.
+
+- **Website:** https://version-time-machine.duckdns.org
+- **First report:** [in December 2026, 38 of 57 exact versions of official
+  images got new content](reports/2026-12.md)
 
 A tag such as `postgres:16.16` is only a name. Its owner can point it to
 different content at any time. Each image also has a digest, a fingerprint of
@@ -69,7 +74,9 @@ visitor  <-  website  <-  Kubernetes (K3s)  <-  Argo CD follows this branch
 ```
 
 - `deploy/website/`: the website, its alarm rules and its Grafana dashboard
-- `deploy/apps/`: what Argo CD installs: the website, and Prometheus with Grafana
+- `deploy/public/`: the door to the internet: Caddy with an HTTPS certificate
+- `deploy/apps/`: what Argo CD installs: the parts above, and Prometheus with
+  Grafana
 - `setup/`: sets up the main server, and more servers if you have them, with
   Ansible
 - `.github/`: the tests, the release, and a test that rebuilds everything on a
@@ -83,9 +90,9 @@ the recordings from GitHub and looks for new ones every 2 minutes.
 
 You need Ubuntu 24.04 on an ARM processor, 4 GB of free memory, 10 GB of free
 disk, and [Tailscale](https://tailscale.com). The server can also do other
-work. Ports 80 and 443 are not used. On GitHub, the newest run of "Release"
-must be green. If it is red, open it and read the error message. It says what
-to do.
+work, but ports 80 and 443 must be free for the website. On GitHub, the newest
+run of "Release" must be green. If it is red, open it and read the error
+message. It says what to do.
 
 ```sh
 git clone https://github.com/mumernadeem/version-time-machine && cd version-time-machine
@@ -153,8 +160,8 @@ starts and nothing is repaired.
 
 ### Open it
 
-Nothing is open to the internet. Run one of these on your own computer, with the
-main server as `your-server`:
+Only the website is open to the internet. For the rest, run one of these on your
+own computer, with the main server as `your-server`:
 
 | What | Command | Then open |
 | --- | --- | --- |
@@ -168,6 +175,23 @@ The user name is `admin`. These commands show the passwords on the server:
 ```sh
 kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
 kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+### Make it public
+
+The website is at https://version-time-machine.duckdns.org. To use another
+address, change it in `deploy/public/Caddyfile`, in `deploy/website/website.yaml`
+and in `.github/workflows/rebuild.yml`. The name must point to the main server,
+and the firewall of your cloud must let ports 80 and 443 through. No other
+program on the main server may use these ports. Do all this before you push.
+Caddy then gets the certificate by itself.
+
+If something was not ready, Caddy tries again later, but it can wait up to 6
+hours. To try at once, run this on the main server, at most twice in one hour,
+because Let's Encrypt limits failed attempts:
+
+```sh
+k3s kubectl -n public delete pod -l app.kubernetes.io/name=caddy
 ```
 
 ### Change it, and go back
@@ -265,18 +289,25 @@ because a history with wrong times is worthless.
 
 ## Read the results carefully
 
-- A change is not an attack. Most changes are normal rebuilds, for example with
-  security fixes.
+- A change alone does not mean an attack. Most changes are normal rebuilds, for
+  example with security fixes. This record cannot tell you why something changed.
 - The program knows only that the content changed between two checks, not the
   exact minute.
 - A digest covers all processor types of an image. If one of them changes, the
   digest changes too.
 
+## Other records
+
+Docker keeps a [public archive](https://github.com/docker-library/repo-info) of
+its own official images in Git. This project adds images from other makers and
+other registries, one place to search all of them, and an API. Quay shows
+replaced content only for a short time, 14 days when we looked.
+
 ## The image list
 
 `images.txt` has one image per line. The versions were chosen on 31 December
 2026. Add new versions when they come out, and keep the old ones, because old
-versions can change too. Use exact versions. Names such as `latest` are meant
+versions can change too. Use the full version number. Names such as `latest` are meant
 to move.
 
 ## Be polite to the sources

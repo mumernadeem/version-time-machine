@@ -1,0 +1,17 @@
+# The only door to the internet. Caddy gets the HTTPS certificate from Let's Encrypt by itself
+# and renews it. The name must point to the main server, and ports 80 and 443 must be open there.
+{
+	admin off
+	http_port 8080
+	https_port 8443
+	servers {
+		protocols h1 h2
+	}
+}
+
+version-time-machine.duckdns.org {
+	encode gzip
+	# Only Prometheus needs these numbers.
+	respond /metrics 404
+	reverse_proxy website.website:80
+}

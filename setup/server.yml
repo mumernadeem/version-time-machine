@@ -25,7 +25,7 @@
       kubelet-arg: ["system-reserved=memory={{ reserve }}"]
       # Workers get their own password. With the main one, a worker could take over the cluster.
       agent-token-file: /etc/rancher/k3s/agent-token
-      # Leave ports 80 and 443 to the programs that already use them.
+      # These would open ports 80 and 443 on every server. Only deploy/public may do that, and only here.
       disable: [traefik, servicelb, gateway-api-crd]
 
   handlers:
