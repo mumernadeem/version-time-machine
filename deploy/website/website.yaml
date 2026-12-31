@@ -75,7 +75,7 @@ spec:
           image: website
           env:
             - {name: VTM_DATA, value: /git/root/current/data}
-            - {name: VTM_URL, value: "http://127.0.0.1:8321"}  # becomes the public address later
+            - {name: VTM_URL, value: "https://version-time-machine.duckdns.org"}
           ports:
             - {name: http, containerPort: 8321}
           readinessProbe:
