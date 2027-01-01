@@ -76,6 +76,7 @@ spec:
           env:
             - {name: VTM_DATA, value: /git/root/current/data}
             - {name: VTM_URL, value: "https://version-time-machine.duckdns.org"}
+            - {name: VTM_LOOKER, value: "http://looker:8322"}
           ports:
             - {name: http, containerPort: 8321}
           readinessProbe:

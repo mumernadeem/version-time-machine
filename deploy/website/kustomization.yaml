@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: website
 resources:
   - website.yaml
+  - looker.yaml
   - monitoring.yaml
 configMapGenerator:
   - name: website-dashboard
@@ -16,4 +17,4 @@ images:
   - name: website
     newName: ghcr.io/mumernadeem/version-time-machine
     # .github/release.sh writes the real digest into the branch "release".
-    digest: sha256:64695c9dd831be3cb52f86853b3f7575b43318f07bacee7774e4b0ace992ae04
+    digest: sha256:5a604ca07aa31639474a05a23839c4af0bd3ae273a3cf280c495b9b82d3e2b33
