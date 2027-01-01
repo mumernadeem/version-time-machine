@@ -323,6 +323,7 @@ class Clock(unittest.TestCase):
             body = b"".join(app({"REQUEST_METHOD": "GET", "PATH_INFO": path}, lambda code, headers: result.update(code=code[:3])))
             return result["code"], body.decode()
         self.assertIn("mumernadeem/version-time-machine//renovate/first-seen", get("/renovate")[1])
+        self.assertIn("https://example.dev/compare?image={{encodeURIComponent packageName}}&amp;from={{currentDigest}}&amp;to=", get("/renovate")[1])
         self.assertIn("1.1", get(f"/seen/{APP}")[1])
         self.assertNotIn("newest 200", get(f"/seen/{APP}")[1])
         self.assertEqual(json.loads(get(f"/api/v1/seen/{APP}")[1])["watched_since"], DAY(1))

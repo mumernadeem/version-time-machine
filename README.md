@@ -7,7 +7,7 @@ This project answers three questions that most registries do not answer:
 2. **What changed** inside it, and did that fix security problems?
 3. **Is my copy old**, although its version number is right?
 
-- **Website:** https://version-time-machine.duckdns.org
+- **Website:** https://version-time-machine.com
 - **Newest report:** [what was inside December's silent updates?](reports/2026-12-inside.md)
 - **First report:** [38 of 57 exact versions of official images got new content
   in December 2026](reports/2026-12.md)
@@ -60,7 +60,7 @@ It looks at Linux on normal Intel and AMD computers. For others, add for example
 ## For Renovate
 
 Two things, and you can use the first one alone. The page
-https://version-time-machine.duckdns.org/renovate has both, ready to copy.
+https://version-time-machine.com/renovate has both, ready to copy.
 
 1. **A link that explains a digest update.** It changes nothing else, so start with
    this one.
@@ -149,11 +149,12 @@ visitor  <-  website  <-  Kubernetes (K3s)  <-  Argo CD follows this branch
 
 - `deploy/website/`: the website, the program that looks inside on request, their
   alarm rules and the Grafana dashboard
-- `deploy/public/`: the door to the internet: Caddy with an HTTPS certificate
+- `deploy/door/`: the door to the internet: Caddy with HTTPS certificates
+- `deploy/public/`: the same on the main server, for old links and another website
 - `deploy/apps/`: what Argo CD installs: the parts above, and Prometheus with
   Grafana
 - `setup/`: sets up the main server, and more servers if you have them, with
-  Ansible
+  Ansible, and prepares the server with the door
 - `.github/`: the tests, the release, and a test that rebuilds everything on a
   new server after each release and adds a second one
 
@@ -165,7 +166,7 @@ the recordings from GitHub and looks for new ones every 2 minutes.
 
 You need Ubuntu 24.04 on an ARM processor, 4 GB of free memory, 10 GB of free
 disk, and [Tailscale](https://tailscale.com). The server can also do other
-work, but ports 80 and 443 must be free for the website. On GitHub, the newest
+work, but ports 80 and 443 must be free. On GitHub, the newest
 run of "Release" must be green. If it is red, open it and read the error
 message. It says what to do.
 
@@ -235,7 +236,7 @@ starts and nothing is repaired.
 
 ### Open it
 
-Only the website is open to the internet. For the rest, run one of these on your
+Only the websites are open to the internet. For the rest, run one of these on your
 own computer, with the main server as `your-server`:
 
 | What | Command | Then open |
@@ -254,19 +255,47 @@ kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-passwor
 
 ### Make it public
 
-The website is at https://version-time-machine.duckdns.org. To use another
-address, change it in `deploy/public/Caddyfile`, in `deploy/website/website.yaml`
-and in `.github/workflows/rebuild.yml`. The name must point to the main server,
-and the firewall of your cloud must let ports 80 and 443 through. No other
-program on the main server may use these ports. Do all this before you push.
-Caddy then gets the certificate by itself.
+The website is at https://version-time-machine.com. Its door is on the server `home`
+in Singapore, one of the workers: a small Caddy, see `deploy/door/`. The website runs
+there, too, so that nobody waits for the long way to Frankfurt. If `home` has no room
+for the website, Kubernetes runs it on another server.
 
-If something was not ready, Caddy tries again later, but it can wait up to 6
-hours. To try at once, run this on the main server, at most twice in one hour,
-because Let's Encrypt limits failed attempts:
+The door has an address of its own, `10.0.0.80`, and opens the ports 80 and 443 only
+there. So it disturbs no other program on that server. In the Oracle console, this
+is a secondary private IP address of `home` with a reserved public one. The firewall
+of the cloud must let ports 80 and 443 through. This prepares the server:
 
 ```sh
-k3s kubectl -n public delete pod -l app.kubernetes.io/name=caddy
+sh setup/door.sh 10.0.0.80
+```
+
+The domain is from Spaceship. There, `@` and `www` each have an A record with that
+public address. Renew the domain every year and keep its e-mail address confirmed,
+because links to the website stay in other people's pull requests.
+
+To use another name, change it in `first_seen.py`, `deploy/door/Caddyfile`,
+`deploy/public/Caddyfile`, `deploy/website/website.yaml` and in this file. A test
+fails if you forget one of them. The name must point to the door before you push.
+Caddy then gets the certificate by itself.
+
+#### The main server
+
+The first address was `version-time-machine.duckdns.org`. It points to the main
+server. There, another Caddy sends visitors to the same page of the new address, see
+`deploy/public/Caddyfile`. Keep it, because old links need it.
+
+If `home` is lost, the main server can show the website itself. At Spaceship, give
+both A records the public address of the main server. Then copy the two parts with
+`version-time-machine.com` from `deploy/door/Caddyfile` to the end of
+`deploy/public/Caddyfile`, and push. Leave `deploy/door/Caddyfile` as it is.
+
+If something was not ready, Caddy tries again later, but it can wait up to 6
+hours. To try at once, run one of these on the main server, at most twice in one
+hour, because Let's Encrypt limits failed attempts:
+
+```sh
+k3s kubectl -n door delete pod -l app.kubernetes.io/name=caddy      # the door on "home"
+k3s kubectl -n public delete pod -l app.kubernetes.io/name=caddy    # the one on the main server
 ```
 
 ### Change it, and go back
@@ -301,6 +330,14 @@ This deletes everything in Kubernetes, also the numbers in Prometheus. The
 recordings and the recorder stay.
 
 After you removed a worker, run `k3s kubectl delete node NAME` on the main server.
+
+On the server with the door, this takes away the address and the certificates:
+
+```sh
+systemctl disable --now version-time-machine-address
+rm -r /etc/systemd/system/version-time-machine-address.service /var/lib/version-time-machine
+ip address del 10.0.0.80/32 dev lo
+```
 
 ## The website without Kubernetes
 

@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from wsgiref.util import setup_testing_defaults
 from wsgiref.validate import validator
 
+import first_seen
 import history
 import recorder
 import website
@@ -389,6 +390,35 @@ class WebsiteTest(unittest.TestCase):
         self.assertEqual(len({e.find(space + "id").text for e in entries}), 3)
         self.assertEqual(entries[1].find(space + "link").get("href"), "https://example.test/image/" + PG)
         self.assertTrue(re.match(r"application/atom\+xml", headers["Content-Type"]))
+
+
+class AddressTest(unittest.TestCase):
+    def test_the_address_is_the_same_in_every_file(self):
+        site = first_seen.SITE
+        name = site.removeprefix("https://")
+        for path, expected in (
+                ("README.md", f"- **Website:** {site}\n"),
+                ("deploy/door/Caddyfile", f"\n{name} {{\n"),
+                ("deploy/door/Caddyfile", f"\nwww.{name} {{\n\tredir {site}{{uri}} permanent\n}}\n"),
+                ("deploy/website/website.yaml", f'{{name: VTM_URL, value: "{site}"}}'),
+                # An old link must always lead to the same page.
+                ("deploy/public/Caddyfile", f"\nversion-time-machine.duckdns.org {{\n\tredir {site}{{uri}} permanent\n}}\n")):
+            with self.subTest(path=path, expected=expected):
+                self.assertIn(expected, (website.HERE / path).read_text(encoding="utf-8"))
+
+    def test_the_door_finds_the_website(self):
+        def read(path):
+            return (website.HERE / path).read_text(encoding="utf-8")
+        address = re.search(r"\n  clusterIP: (\S+)\n", read("deploy/website/website.yaml"))[1]
+        self.assertIn(f"\n\treverse_proxy {address}:80\n", read("deploy/door/Caddyfile"))
+        # The door may open its ports only on its own address. The other one belongs to other programs.
+        ports = re.findall(r"hostPort: (\d+)(.*)}", read("deploy/door/door.yaml"))
+        self.assertEqual(ports, [("80", ", hostIP: 10.0.0.80"), ("443", ", hostIP: 10.0.0.80")])
+        self.assertIn("\nsh setup/door.sh 10.0.0.80\n", read("README.md"))
+        # Caddy must find its folder for the certificates, and it must be allowed to write there.
+        folder = re.search(r"hostPath: {path: (\S+), type: Directory}", read("deploy/door/door.yaml"))[1]
+        user = re.search(r"runAsUser: (\d+)\n", read("deploy/door/door.yaml"))[1]
+        self.assertIn(f"\ninstall -d -m 700 -o {user} -g {user} {folder}\n", read("setup/door.sh"))
 
 
 if __name__ == "__main__":

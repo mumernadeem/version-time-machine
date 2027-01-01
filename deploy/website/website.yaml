@@ -27,6 +27,17 @@ spec:
       labels:
         app.kubernetes.io/name: website
     spec:
+      # The door is on the server "home", see deploy/door. So the website runs there, too, and nobody waits for the
+      # long way to another server. If "home" has no room for it, it runs on any other server.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - {key: kubernetes.io/hostname, operator: In, values: [home]}
+      tolerations:
+        - {key: region, operator: Exists, effect: NoSchedule}  # for a server with "away"
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 60
@@ -75,7 +86,7 @@ spec:
           image: website
           env:
             - {name: VTM_DATA, value: /git/root/current/data}
-            - {name: VTM_URL, value: "https://version-time-machine.duckdns.org"}
+            - {name: VTM_URL, value: "https://version-time-machine.com"}
             - {name: VTM_LOOKER, value: "http://looker:8322"}
           ports:
             - {name: http, containerPort: 8321}

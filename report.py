@@ -14,10 +14,10 @@ from datetime import date
 
 import explain
 import explanations
+from first_seen import SITE
 from history import short_name
 
 HERE = pathlib.Path(__file__).resolve().parent
-SITE = "https://version-time-machine.duckdns.org"
 WHAT = {"security": "security fixes", "older": "older parts than before", "system": "another release of the system",
         "program": "another version of a program inside",
         "settings": "changed settings", "packages": "only ordinary changes", "nothing": "same packages and settings",

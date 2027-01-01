@@ -584,7 +584,7 @@ because <a href="{source}/commits/main/data/seen/{name}.json">every change is pu
         """How to use this project in Renovate."""
         line = json.dumps({"extends": ["config:recommended", f"github>{SOURCE.partition('github.com/')[2]}//renovate/first-seen"]}, indent=2)
         link = json.dumps({"packageRules": [{"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"], "changelogUrl":
-                          first_seen.COMPARE.replace("https://version-time-machine.duckdns.org", self.url)}]}, indent=2)
+                          first_seen.COMPARE.replace(first_seen.SITE, self.url)}]}, indent=2)
         watched = join(fill('<li><a href="/seen/{name}">{name}</a></li>', name=name) for name in sorted(self.clock_checks()))
         return page("For Renovate", fill("""<h1>Give your update robot the two facts it is missing</h1>
 <p class="lead">When only the content of a version changes, the pull request of Renovate does not say why. And for many images
