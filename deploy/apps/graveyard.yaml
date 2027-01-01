@@ -1,0 +1,23 @@
+# The website of another project, https://github.com/mumernadeem/graveyard. Its files are in that project.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: graveyard
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mumernadeem/graveyard
+    targetRevision: master
+    path: site
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: graveyard
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions:
+      - ServerSideApply=true
+    retry:
+      limit: -1
+      refresh: true
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}
