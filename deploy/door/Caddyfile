@@ -1,0 +1,22 @@
+# The door of the website. Caddy gets the HTTPS certificates from Let's Encrypt by itself and renews them.
+# Both names must point to the public address that belongs to 10.0.0.80, see "Make it public" in README.md.
+{
+	admin off
+	http_port 8080
+	https_port 8443
+	servers {
+		protocols h1 h2
+	}
+}
+
+version-time-machine.com {
+	encode gzip
+	# Only Prometheus needs these numbers.
+	respond /metrics 404
+	# The fixed address of the website. With a name, each visit would first ask the main server, which is far away.
+	reverse_proxy 10.43.0.21:80
+}
+
+www.version-time-machine.com {
+	redir https://version-time-machine.com{uri} permanent
+}

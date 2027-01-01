@@ -9,9 +9,11 @@ for file in daily.sh hourly.sh setup/*.sh .github/*.sh; do sh -n "$file"; done
 
 echo "== The files of the website"
 kubectl kustomize deploy/website > "$work/website.yaml"
-kubectl kustomize deploy/public > "$work/public.yaml"
-docker run --rm -v "$PWD/deploy/public:/etc/caddy:ro" "$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].image' "$work/public.yaml")" \
-    caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+for part in public door; do
+    kubectl kustomize "deploy/$part" > "$work/$part.yaml"
+    docker run --rm -v "$PWD/deploy/$part:/etc/caddy:ro" "$(yq 'select(.kind == "Deployment" or .kind == "DaemonSet") | .spec.template.spec.containers[0].image' "$work/$part.yaml")" \
+        caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+done
 
 echo "== Prometheus, Grafana and Argo CD with our settings"
 app=deploy/apps/monitoring.yaml
@@ -38,7 +40,7 @@ check() {
         -schema-location default \
         -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/30883252474b5f2f5eba6a187d7bdc40da0678da/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' "$@"
 }
-check -strict "$work/website.yaml" "$work/public.yaml" deploy/apps/*.yaml setup/root.yaml
+check -strict "$work/website.yaml" "$work/public.yaml" "$work/door.yaml" deploy/apps/*.yaml setup/root.yaml
 check "$work/monitoring.yaml" "$work/argocd.yaml"
 
 echo "== The alarm rules"

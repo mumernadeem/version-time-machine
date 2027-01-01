@@ -27,6 +27,7 @@ wait_for "Argo CD follows the branch release" root_synced
 wait_for "Argo CD: website" healthy website
 wait_for "Argo CD: monitoring" healthy monitoring
 wait_for "Argo CD: public" healthy public
+wait_for "Argo CD: door" healthy door
 wait_for "Argo CD: graveyard" healthy graveyard
 wait_for "the website shows recordings" curl -fsS http://10.43.0.21/healthz
 wait_for "Prometheus reads the website" prometheus 'vtm_recordings{job="website"} > 0'

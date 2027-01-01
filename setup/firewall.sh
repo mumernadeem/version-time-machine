@@ -14,9 +14,10 @@ input_rule() { iptables -w 30 "$1" INPUT ${2:-} -j VTM-IN; }
 forward_rule() { iptables -w 30 "$1" FORWARD ${2:-} -j VTM-FWD; }
 raw_rule() { iptables -w 30 -t raw "$1" PREROUTING ${2:-} ! -i lo -s "$PODS" -j VTM-RAW; }
 ipv6_rule() { ip6tables -w 30 "$1" INPUT ${2:-} ! -i lo -p tcp -m multiport --dports 6443,9100,10250 -j DROP; }
+ipv6_pods_rule() { ip6tables -w 30 "$1" INPUT ${2:-} -i cni0 -j DROP; }
 
 if [ "${1:-}" = remove ]; then
-    for rule in input_rule forward_rule raw_rule ipv6_rule; do
+    for rule in input_rule forward_rule raw_rule ipv6_rule ipv6_pods_rule; do
         while "$rule" -C 2>/dev/null; do "$rule" -D; done
     done
     for chain in "filter VTM-IN" "filter VTM-FWD" "raw VTM-RAW"; do
@@ -76,6 +77,8 @@ RULES
 input_rule -C 2>/dev/null || input_rule -I 1
 forward_rule -C 2>/dev/null || forward_rule -I 1
 raw_rule -C 2>/dev/null || raw_rule -I 1
-# The same ports also listen on IPv6.
+# The same ports also listen on IPv6. And pods use only IPv4 here, but Linux gives each of them an IPv6 address for the
+# way to this server, too. Nobody may use it to reach the other programs.
 [ -d /proc/sys/net/ipv6 ] || exit 0
 ipv6_rule -C 2>/dev/null || ipv6_rule -I 1
+ipv6_pods_rule -C 2>/dev/null || ipv6_pods_rule -I 1

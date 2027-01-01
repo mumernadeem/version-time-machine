@@ -61,14 +61,17 @@ jobs:
 
       - name: Check that a pod cannot reach the other programs of the server
         run: |
-          python3 -m http.server 5901 --bind 0.0.0.0 > /dev/null 2>&1 &
+          python3 -m http.server 5901 --bind :: > /dev/null 2>&1 &   # IPv4 and IPv6
           curl -fsS --max-time 5 --retry 10 --retry-delay 1 --retry-all-errors -o /dev/null http://10.42.0.1:5901/
+          six=$(ip -6 -o address show dev cni0 scope link | awk '{sub("/.*", "", $4); print $4; exit}')
+          [ -z "$six" ] || curl -fsS --max-time 5 -o /dev/null "http://[$six%25cni0]:5901/"
           connect() {
             sudo k3s kubectl -n website exec deployment/website -c website -- \
               python -c "import socket; socket.create_connection(('$1', $2), 5)"
           }
           connect 10.43.0.1 443   # the Kubernetes API must be open
           if connect 10.42.0.1 5901; then echo "::error::The port is open for pods."; exit 1; fi
+          if [ -n "$six" ] && connect "$six%eth0" 5901; then echo "::error::The port is open for pods over IPv6."; exit 1; fi
 
       - name: Open the website from outside
         run: |
