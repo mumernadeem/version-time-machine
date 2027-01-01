@@ -17,4 +17,4 @@ images:
   - name: website
     newName: ghcr.io/mumernadeem/version-time-machine
     # .github/release.sh writes the real digest into the branch "release".
-    digest: sha256:e54ec2242e54afb89102f1be026c8d01c15ba8d93d9706e645f7728234be619d
+    digest: sha256:d02981ed18f8e36110d09e4171fdb453e1e970488bb536600c76b9c2c772c498

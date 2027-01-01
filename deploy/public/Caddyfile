@@ -1,5 +1,6 @@
-# The only door to the internet. Caddy gets the HTTPS certificate from Let's Encrypt by itself
-# and renews it. The name must point to the main server, and ports 80 and 443 must be open there.
+# The door of the main server. Caddy gets the HTTPS certificates from Let's Encrypt by itself and renews
+# them. Each name must point to the main server, and ports 80 and 443 must be open there.
+# The door of the website is on another server, see deploy/door.
 {
 	admin off
 	http_port 8080
@@ -9,11 +10,9 @@
 	}
 }
 
+# The first address of the website. Old links must always work.
 version-time-machine.duckdns.org {
-	encode gzip
-	# Only Prometheus needs these numbers.
-	respond /metrics 404
-	reverse_proxy website.website:80
+	redir https://version-time-machine.com{uri} permanent
 }
 
 graveyard-gate.duckdns.org {
