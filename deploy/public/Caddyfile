@@ -15,3 +15,7 @@ version-time-machine.duckdns.org {
 	respond /metrics 404
 	reverse_proxy website.website:80
 }
+
+graveyard-gate.duckdns.org {
+	reverse_proxy website.graveyard:80
+}
