@@ -117,7 +117,7 @@
         "digest"
       ],
       "minimumReleaseAgeBehaviour": "timestamp-optional",
-      "changelogUrl": "https://version-time-machine.duckdns.org/compare?image={{encodeURIComponent packageName}}&from={{currentDigest}}&to={{newDigest}}"
+      "changelogUrl": "https://version-time-machine.com/compare?image={{encodeURIComponent packageName}}&from={{currentDigest}}&to={{newDigest}}"
     },
     {
       "description": "The first digest of a version. There is no old content to compare with.",
