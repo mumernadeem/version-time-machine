@@ -12,8 +12,18 @@ DynamicUser=yes
 BindReadOnlyPaths=/root/version-time-machine/website.py:/srv/vtm/website.py
 BindReadOnlyPaths=/root/version-time-machine/history.py:/srv/vtm/history.py
 BindReadOnlyPaths=/root/version-time-machine/recorder.py:/srv/vtm/recorder.py
+BindReadOnlyPaths=/root/version-time-machine/explanations.py:/srv/vtm/explanations.py
+BindReadOnlyPaths=/root/version-time-machine/explain.py:/srv/vtm/explain.py
+BindReadOnlyPaths=/root/version-time-machine/inside.py:/srv/vtm/inside.py
+BindReadOnlyPaths=/root/version-time-machine/layers.py:/srv/vtm/layers.py
+BindReadOnlyPaths=/root/version-time-machine/versions.py:/srv/vtm/versions.py
+BindReadOnlyPaths=/root/version-time-machine/fixes.py:/srv/vtm/fixes.py
+BindReadOnlyPaths=/root/version-time-machine/describe.py:/srv/vtm/describe.py
+BindReadOnlyPaths=/root/version-time-machine/first_seen.py:/srv/vtm/first_seen.py
 BindReadOnlyPaths=/root/version-time-machine/style.css:/srv/vtm/style.css
 BindReadOnlyPaths=/root/version-time-machine/data/daily:/srv/vtm/data/daily
+BindReadOnlyPaths=-/root/version-time-machine/data/inside:/srv/vtm/data/inside
+BindReadOnlyPaths=-/root/version-time-machine/data/seen:/srv/vtm/data/seen
 WorkingDirectory=/srv/vtm
 Environment=VTM_URL=http://127.0.0.1:8321 PYTHONDONTWRITEBYTECODE=1
 # 127.0.0.1 means that only this server can open the website.

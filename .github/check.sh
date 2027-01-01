@@ -5,7 +5,7 @@ kubernetes=1.37.4
 prometheus=quay.io/prometheus/prometheus:v3.17.0
 work=$(mktemp -d)
 
-for file in daily.sh setup/*.sh .github/*.sh; do sh -n "$file"; done
+for file in daily.sh hourly.sh setup/*.sh .github/*.sh; do sh -n "$file"; done
 
 echo "== The files of the website"
 kubectl kustomize deploy/website > "$work/website.yaml"

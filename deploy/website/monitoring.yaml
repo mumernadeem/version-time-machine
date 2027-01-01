@@ -45,6 +45,18 @@ spec:
           labels: {severity: warning}
           annotations:
             summary: More than 5% of the checks failed in the newest recording.
+        - alert: ClockLate
+          expr: time() - max(vtm_clock_last_check_timestamp_seconds > 0) > 3 * 3600
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: Nobody has looked for new versions for more than 3 hours. Look at data/hourly.log on the server.
+        - alert: LookerDown
+          expr: kube_deployment_status_replicas_available{namespace="website",deployment="looker"} < 1
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: The website works, but it cannot compare new contents.
         - alert: RecordingDamaged
           expr: max(vtm_damaged_files) > 0
           for: 10m

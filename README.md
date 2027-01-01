@@ -1,21 +1,94 @@
 # Version time machine
 
-This program records which content popular container image versions point to.
-Run it every day, and it builds a history. For most images outside Docker's
-official ones, this is hard or impossible to create later.
+The version number of a container image stays the same. What is inside does not.
+This project answers three questions that most registries do not answer:
+
+1. **When** did this version really appear?
+2. **What changed** inside it, and did that fix security problems?
+3. **Is my copy old**, although its version number is right?
 
 - **Website:** https://version-time-machine.duckdns.org
-- **First report:** [in December 2026, 38 of 57 exact versions of official
-  images got new content](reports/2026-12.md)
+- **Newest report:** [what was inside December's silent updates?](reports/2026-12-inside.md)
+- **First report:** [38 of 57 exact versions of official images got new content
+  in December 2026](reports/2026-12.md)
 
 A tag such as `postgres:16.16` is only a name. Its owner can point it to
 different content at any time. Each image also has a digest, a fingerprint of
 its exact content. This program saves the digest behind every tag, so you can
 see when the content changed. A small website and an API show the result.
 
-It never downloads an image. It needs Python 3.9 or newer and nothing else.
+It needs Python and no other packages: 3.9 or newer for the recorder and the
+website, 3.14 to look inside images with a new kind of packing (zstd).
 
-## Try it
+## Is your copy old?
+
+Kubernetes and Docker keep the copy that they already have. When the makers of an
+image publish security fixes under the same version number, the number does not
+show it. This command does:
+
+```sh
+git clone --depth 1 https://github.com/mumernadeem/version-time-machine && cd version-time-machine
+kubectl get pods -A -o json | python3 check.py
+```
+
+```
+OLD    postgres:16.16   (shop/db-0)
+       Your copy is from 2026-11-24, the newest from 2026-12-19.
+       The updated packages contain fixes for 24 known security problems.
+         openssl      3.5.9-1~deb13u1 -> 3.5.10-1~deb13u1   13 fixes
+         glibc        2.41-12+deb13u5 -> 2.41-12+deb13u6   8 fixes
+```
+
+It only reads. It asks the registries of your images, Amazon's public copy of the
+official images, and the public security lists of Debian, Ubuntu, Alpine, Red Hat
+and CISA. The first run can download about 100 MB. Nothing about your cluster is
+sent to us. For Docker without Kubernetes, or for one image:
+
+```sh
+docker image ls -a --digests --format '{{.Repository}}:{{.Tag}}@{{.Digest}}' | python3 check.py
+python3 check.py postgres:16.16@sha256:...
+```
+
+`--fail` ends with an error if fixes are missing, or if we cannot see that in an old
+copy. We look up fixes only for the packages of the system. So we cannot see it if the
+program itself has another version, or if the system inside is another release. Images
+that could not be checked are no error. `--json` is for other programs, and `--deep`
+also looks inside images whose makers publish no package list. That needs a download.
+On servers with another processor type, add for example `--platform linux/arm64`.
+
+## For Renovate
+
+Two things, and you can use the first one alone. The page
+https://version-time-machine.duckdns.org/renovate has both, ready to copy.
+
+1. **A link that explains a digest update.** It changes nothing else, so start with
+   this one.
+2. **Waiting before new versions. This is in test. Please do not use it for real
+   work yet.** Renovate can wait some days before it trusts a new version, but for
+   many images outside Docker Hub it does not know when a version appeared. We write
+   that down about once an hour. If somebody replaces the content of one of the newest
+   versions, the waiting starts again.
+
+   ```json
+   {
+     "extends": ["config:recommended", "github>mumernadeem/version-time-machine//renovate/first-seen"]
+   }
+   ```
+
+   This changes only full versions such as `1.2.3` of the images in
+   `repositories.txt`, without those from Quay. Renovate then waits 3 days, even if
+   your own setting is longer, and in the first 3 days after we start with an image it
+   offers nothing new for it. It reads plain files from GitHub Pages. If it cannot read
+   them, it stops updating these images and may close its open pull requests for them.
+   If our hourly check stops, it sees no new versions and does not warn you. If we cannot
+   look at one image for more than 2 days, it leaves the rule, and Renovate takes its new
+   versions without our waiting time again. So try it in one repository first. Your own
+   rules for `docker` images must also name `custom.firstseen`.
+
+GitHub [tests every day](.github/renovate-test.sh) what the real Renovate does with
+these rules.
+
+## Try the recorder
 
 ```sh
 python3 -m unittest            # run the tests
@@ -60,8 +133,8 @@ python3 website.py             # then open http://127.0.0.1:8321
 You can search an image or a digest, see the history of an image, and follow
 all changes in a list or in a feed reader. The page `/api` explains the API.
 
-The website only reads the files in `data/daily`. It never writes there, and
-the recorder does not need it. It notices new recordings by itself.
+The website only reads the files in `data/daily`, `data/inside` and `data/seen`. It
+never writes there, and the recorder does not need it. It notices new files by itself.
 
 The page `/metrics` has numbers for Prometheus.
 
@@ -73,7 +146,8 @@ change on "main"  ->  GitHub tests it and builds an image  ->  branch "release"
 visitor  <-  website  <-  Kubernetes (K3s)  <-  Argo CD follows this branch
 ```
 
-- `deploy/website/`: the website, its alarm rules and its Grafana dashboard
+- `deploy/website/`: the website, the program that looks inside on request, their
+  alarm rules and the Grafana dashboard
 - `deploy/public/`: the door to the internet: Caddy with an HTTPS certificate
 - `deploy/apps/`: what Argo CD installs: the parts above, and Prometheus with
   Grafana
@@ -105,8 +179,8 @@ If the server has other big programs, add for example `-e reserve=14Gi` to the
 last command. Kubernetes then leaves them this much memory. The command takes
 some minutes. You can run it again at any time. Nothing
 releases a change in `setup/` by itself. After you pushed one, run
-`git pull --rebase origin main` in this folder on every server, and then the
-last command again.
+`flock data/lock git pull --rebase origin main` in this folder on every server, and
+then the last command again. `flock` waits until no recording is running.
 
 ### Add another server
 
@@ -123,7 +197,7 @@ between continents is slow.
    On the server with the recorder, the folder is already there:
 
    ```sh
-   cd ~/version-time-machine && git pull --rebase origin main
+   cd ~/version-time-machine && flock data/lock git pull --rebase origin main
    ```
 
 2. Copy the password for workers from the main server. Run this on your own
@@ -199,15 +273,20 @@ k3s kubectl -n public delete pod -l app.kubernetes.io/name=caddy
 Commit a change, then run `git pull --rebase origin main` and `git push`. The
 pull is needed because the server adds its recordings to `main`. If the tests
 pass, the website changes a few minutes later. The old version keeps running
-until the new one answers. To go back, run `git revert`, then pull and push in
-the same way. Do not change things with `kubectl`, because Argo CD puts them
-back.
+until the new one answers. To go back, run `git revert` for the commit with the
+code, then pull and push in the same way. Never do this with a commit that added
+files to `data/` or `renovate/`, because those files would be gone. So keep code and
+data in separate commits. Do not change things with `kubectl`, because Argo CD puts
+them back.
 
-The recorder is different. The server takes a new `recorder.py`, `images.txt`
-or `daily.sh` with its next recording, even if the tests on GitHub fail, and
-uses it from the recording after that. If the recorder cannot start or cannot
-read the list, the server keeps the old files and reports a failed run. Run
-`python3 -m unittest` before you push such a change.
+The programs that run on the server are different: `daily.sh`, `hourly.sh` and
+everything that they start. The server takes new files within an hour, even if the
+tests on GitHub fail, and uses them from the next run on. If the recorder cannot
+start or cannot read the list, the server keeps the old files and reports a failed
+run. Run `python3 -m unittest` before you push such a change.
+
+To stop with an image, delete only its line in `images.txt` or `repositories.txt`.
+Do not delete files in `data/` by hand.
 
 ### Remove it
 
@@ -240,6 +319,54 @@ changed `website.service`, run the `cp` and `daemon-reload` lines again first.
 To see the website on your own computer, run
 `ssh -N -L 8321:127.0.0.1:8321 root@your-server`.
 
+## Look inside, and write down new versions
+
+`hourly.sh` does three things once an hour. The recorder does not need it.
+
+| Program | What it does | Where it saves |
+| --- | --- | --- |
+| `first_seen.py` | looks for new versions and replaced content of the images in `repositories.txt` | `data/seen`, and for Renovate `data/renovate` and `renovate` |
+| `describe.py run` | looks inside each new change and explains it | `data/inside` |
+| `describe.py collect` | remembers what is inside the versions of today | `data/cache` |
+
+The last one matters because some registries delete replaced content within hours.
+Then nobody can look inside any more. `data/cache` is not in Git, so keep a copy of
+it on another computer.
+
+Add it on the server with `crontab -e`. It does not run at the same minute as the
+recorder:
+
+```
+47 * * * * sh $HOME/version-time-machine/hourly.sh >> $HOME/version-time-machine/data/hourly.log 2>&1
+```
+
+The files for Renovate need one setting in the repository: **Settings > Pages >
+Source: GitHub Actions**.
+
+For a message when it fails, save the address of a second check at healthchecks.io
+in `alert_url_hourly.txt`.
+
+To explain older changes of official images, copy Docker's public archive once. It
+knows them since 2016, but package lists exist only for newer ones:
+
+```sh
+git clone --filter=blob:none https://github.com/docker-library/repo-info ~/repo-info
+python3 describe.py archive ~/repo-info --since 2026-01-01
+```
+
+`python3 report.py 2026-12` writes the report of a month from the saved files.
+
+### How it looks inside
+
+Many makers store two small files next to an image: a list of everything inside
+(SBOM) and a build record. `inside.py` compares them without downloading the image.
+If there is no list, `layers.py` reads the package database from the image. Then
+`fixes.py` asks the lists of Debian, Ubuntu, Alpine and Red Hat which security
+problems the new packages fixed. `looker.py` does the same when somebody asks for
+two digests on the page `/compare`.
+
+We say what changed. We never say that an update is safe.
+
 ## Get a message when a recording fails
 
 1. Create a free account at https://healthchecks.io and add one check.
@@ -259,7 +386,7 @@ file.
 
 ## Restore from a backup
 
-The files in `data/daily` are enough to recreate everything:
+The files in `data/daily` are enough to recreate the database:
 
 ```sh
 python3 recorder.py rebuild
@@ -268,10 +395,17 @@ python3 recorder.py rebuild
 It checks every saved file first, and it keeps the old database as
 `data/history.db.old`. Test this once in a fresh copy of the repository.
 
+Keep a copy of `data/seen` and `data/inside`, too. Nobody can create them again:
+later, most registries do not say when a version appeared, and many delete old
+content.
+
 ## What it saves
 
 - `data/daily/`: one CSV file for each run. These files are the real history.
   Keep them in Git, and keep a copy away from the server.
+- `data/seen/`: when each version first appeared, one file for each image. A time
+  changes only if a version disappears and comes back. Git shows every change.
+- `data/inside/`: what was inside each change, one small file for each.
 - `data/history.db`: a SQLite database for quick searches. Git ignores it.
 
 Each check has one of three results:
@@ -290,7 +424,10 @@ because a history with wrong times is worthless.
 ## Read the results carefully
 
 - A change alone does not mean an attack. Most changes are normal rebuilds, for
-  example with security fixes. This record cannot tell you why something changed.
+  example with security fixes.
+- A fixed problem in a package does not prove that anybody could attack your program
+  through it.
+- We can see only what the package lists show. A change in other files stays unseen.
 - The program knows only that the content changed between two checks, not the
   exact minute.
 - A digest covers all processor types of an image. If one of them changes, the

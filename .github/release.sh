@@ -10,7 +10,7 @@ commit=$(git rev-parse HEAD)
 
 # Somebody may start an old run again. It must not replace a newer release.
 git fetch -q --depth=1 origin main
-if ! git diff --quiet HEAD FETCH_HEAD -- . ':!data' ':!*.md'; then
+if ! git diff --quiet HEAD FETCH_HEAD -- . ':!data' ':!renovate' ':!*.md'; then
     echo "There is newer code on main. Its own run releases it."
     exit 0
 fi

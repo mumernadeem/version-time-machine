@@ -4,9 +4,9 @@
     python3 website.py                   open http://127.0.0.1:8321 to see it
     gunicorn "website:create_app()"      run it on a server
 
-It only reads the files in data/daily. The recorder does not need it, so if the
-website stops, the recording goes on. It needs Python 3.9 or newer and no other
-packages. Gunicorn is needed only on a server.
+It only reads the files in data/daily, data/inside and data/seen. The recorder does not
+need it, so if the website stops, the recording goes on. It needs Python 3.9 or newer and
+no other packages. Gunicorn is needed only on a server.
 """
 import argparse
 import hashlib
@@ -19,13 +19,20 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from http.client import HTTPException
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, quote, urlencode
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from history import Store, full_name, parse_time, split_query
+import explain
+import first_seen
+import inside
+from explanations import ExplanationStore, missing_fixes
+from history import Store, full_name, parse_time, short_name, split_query
 
 HERE = pathlib.Path(__file__).resolve().parent
 STYLE = (HERE / "style.css").read_bytes()
@@ -41,6 +48,13 @@ MAX_QUERY = 300   # the part that is shown and searched
 SHOWN_DAYS = 90
 UNCOUNTED = ("/healthz", "/metrics")  # only Kubernetes and Prometheus ask for these
 TEXT = "text/plain; charset=utf-8"
+PULL_POLICY = "https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy"
+ARCHIVE = "https://github.com/docker-library/repo-info"
+LEVELS = {"older": "Older parts", "system": "Other system release", "program": "Program changed", "settings": "Settings changed",
+          "security": "Security fixes", "packages": "Packages changed", "nothing": "Same packages", "unknown": "Cannot look inside"}
+# Where the makers of each system explain a security problem
+PROBLEMS = {"debian": "https://security-tracker.debian.org/tracker/", "ubuntu": "https://ubuntu.com/security/",
+            "alpine": "https://security.alpinelinux.org/vuln/", "redhatlinux": "https://access.redhat.com/security/cve/"}
 FEED_ID = uuid.UUID("5f0c3c5e-3a56-4a3b-9d53-0f8f5a0f6f11")  # never change this
 
 HEADERS = [
@@ -164,22 +178,63 @@ def change_list(history, changes):
     return fill('<ul class="changes">{rows}</ul>', rows=join(rows))
 
 
-def page(title, body, site, code="200 OK", search=True):
+def inside_url(change):
+    return "/inside/" + quote(change["id"])
+
+
+def inside_list(changes):
+    """A list of explained changes. Each one says in one sentence what it brought."""
+    rows = [fill('<li><div><strong><a href="{url}">{name}</a></strong> <span class="level {level}">{label}</span> '
+                 '<span class="when">{day}</span></div><p>{headline}</p>{parts}</li>',
+                 url=inside_url(c), name=short_name(c["image"]), level=c["level"], label=LEVELS.get(c["level"], ""),
+                 day=show_day(c["noticed"]), headline=c["headline"], parts=fill(
+                     '<p class="parts">{parts}</p>', parts=join(fill(
+                         '<span>{name}{count}</span> ', name=g["name"], count=fill(" <b>{n}</b>", n=g["fixes"]) if g["fixes"] else "")
+                         for g in c.get("groups", [])[:6])) if c.get("groups") else "") for c in changes]
+    return fill('<ul class="changes inside">{rows}</ul>', rows=join(rows))
+
+
+def problem_link(fix, system):
+    """Link a security problem to the people who fixed it."""
+    start = PROBLEMS.get((system or {}).get("name"))
+    if not start or not fix["id"].startswith("CVE-"):
+        return fill("{id}", id=fix["id"])
+    return fill('<a href="{url}">{id}</a>', url=start + fix["id"], id=fix["id"])
+
+
+WAITING = threading.BoundedSemaphore(3)  # so many visitors may wait for looker.py. The other threads stay free for the pages
+
+
+def ask_looker(url, image, old, new):
+    """Ask the program that looks inside on request. It answers at once, even if the work is not done yet."""
+    question = urlencode({"image": image, "from": old, "to": new})
+    if not WAITING.acquire(timeout=0.2):
+        return {"state": "busy"}
+    try:
+        with urllib.request.urlopen(f"{url}/look?{question}", timeout=5) as answer:
+            return json.load(answer)
+    except (OSError, ValueError, HTTPException):
+        return {"state": "failed", "reason": "The part of this website that looks inside does not answer. Please try again later."}
+    finally:
+        WAITING.release()
+
+
+def page(title, body, site, code="200 OK", search=True, wait=False):
     document = fill("""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}{name}</title>
-<meta name="description" content="A public record of which content popular container image versions point to, checked twice a day.">
+<meta name="description" content="What changed inside container images although the version number stayed the same. A public record, checked twice a day.">
 <link rel="stylesheet" href="{style}">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="alternate" type="application/atom+xml" title="Changes" href="/changes.atom">
+<link rel="alternate" type="application/atom+xml" title="Changes" href="/changes.atom">{wait}
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
 <header><nav aria-label="Main"><a class="name" href="/">Version time machine</a>
-<a href="/changes">Changes</a> <a href="/api">API</a> <a href="{source}">Source</a></nav>{search}</header>
+<a href="/changes">Changes</a> <a href="/compare">Compare</a> <a href="/renovate">Renovate</a> <a href="/api">API</a> <a href="{source}">Source</a></nav>{search}</header>
 <main id="main">
 {late}{body}
 </main>
@@ -188,7 +243,7 @@ def page(title, body, site, code="200 OK", search=True):
 </body>
 </html>
 """, title=title, name="" if title == NAME else f" - {NAME}", style=STYLE_URL, source=SOURCE, search=search_form() if search else Safe(""),
-        late=site.late_notice(), body=body, status=site.status_line())
+        wait=Safe('\n<meta http-equiv="refresh" content="4">') if wait else "", late=site.late_notice(), body=body, status=site.status_line())
     return code, "text/html; charset=utf-8", document.encode()
 
 
@@ -197,8 +252,9 @@ def page(title, body, site, code="200 OK", search=True):
 class Site:
     """One request. It keeps the same history from start to end."""
 
-    def __init__(self, history, now, url, visits):
-        self.history, self.now, self.url, self.visits = history, now, url, visits
+    def __init__(self, history, now, url, visits, explained, looker=None, folder=None):
+        self.history, self.now, self.url, self.visits, self.explained = history, now, url, visits, explained
+        self.looker, self.folder = looker, folder
         self.today = now.date()
 
     def status_line(self):
@@ -227,6 +283,9 @@ class Site:
         since = show_day(h.recordings[0])
         title = (f"{changed:,} of {len(now):,} versions changed since {since}" if changed
                  else f"None of {len(now):,} versions has changed since {since}")
+        looked = self.looked_inside()
+        if looked:
+            title = "The version number stays the same. What is inside does not."
         recent = (fill('<section><h2>Newest changes</h2>{list}<p><a href="/changes">See every change</a></p></section>',
                        list=change_list(h, h.changes[:5])) if h.changes else Safe(""))
         rows = [fill('<li><h3>{name} <small>{registry}</small></h3><p>{tags}</p></li>',
@@ -237,19 +296,47 @@ class Site:
 <p class="lead">A version such as <code>postgres:16.16</code> is only a name. Its owner can put different content
 behind it at any time. We write down what is behind {count} names twice a day, so you can look back.</p>
 {form}
+{looked}
 {recent}
 <section><h2>All versions</h2>
-<p>Orange means that the content changed or the tag was removed. Choose a version to see its history.</p>
+<p>Orange means that the content changed or the tag was removed since {since}. Choose a version to see its history.</p>
 <ul class="all">{rows}</ul></section>
 <section class="how"><h2>How to read this</h2>
 <ul><li><strong>A change alone does not mean an attack.</strong> Most changes are normal rebuilds, for example with
-security fixes. We cannot see why something changed.</li>
+security fixes. For many changes we can show what is different and why.</li>
 <li><strong>Times are a range.</strong> We know only that the content changed between two checks.</li>
 <li><strong>A digest is a fingerprint.</strong> It covers the content for all processor types, so a change for one of
 them changes the digest.</li>
 <li><strong>Gaps stay visible.</strong> If a check failed or a day is missing, we say so. We never guess.</li></ul></section>""",
-                    title=title, count=f"{len(now):,}", form=search_form(big=True), recent=recent, rows=join(rows))
+                    title=title, count=f"{len(now):,}", form=search_form(big=True), looked=looked, recent=recent, rows=join(rows),
+                    since=since)
         return page(NAME, body, self, search=False)
+
+    def looked_inside(self):
+        """The start of the front page: what the changes of the newest full month brought."""
+        if not self.explained.all:
+            return Safe("")
+        months = {c["noticed"][:7] for c in self.explained.all}
+        # This month is not over yet, so show the one before.
+        month = max((m for m in months if m < self.today.isoformat()[:7]), default=max(months))
+        n = self.explained.numbers(month)
+        name = f"{date.fromisoformat(month + '-01'):%B %Y}"
+        facts = [(n["changes"], "changes without a new version number"), (n["with_fixes"], "of them brought security fixes"),
+                 (n["problems"], "known security problems that these updates are listed as fixing"),
+                 (n["systems"], "moved to another release of the system, as far as the lists show")]
+        return fill("""<section><h2>What we found inside, {month}</h2>
+<dl class="numbers">{facts}</dl>
+<p>We found them in {versions} on our list. The makers of official images promise such rebuilds, and most are good news. But <strong>a copy from before the change stays old</strong>, and it shows the same version number. Kubernetes and Docker <a href="{policy}">do not download it again</a> by themselves.</p>
+{list}
+<p><a href="/changes">See every change</a></p></section>
+<section><h2>Check your own copies</h2>
+<p>Search for a version together with its digest, such as <code>postgres:16.16@sha256:…</code>. Or check everything that
+runs in your cluster with <a href="{source}/blob/main/check.py">check.py</a> from our repository. It only reads.</p>
+<pre tabindex="0">git clone --depth 1 {source} &amp;&amp; cd version-time-machine
+kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, versions=many(n["versions"], "version"),
+                    facts=join(fill("<div><dt>{text}</dt><dd>{number}</dd></div>", number=f"{number:,}", text=text)
+                               for number, text in facts), policy=PULL_POLICY, source=SOURCE,
+                    list=inside_list([c for c in self.explained.all if c["noticed"].startswith(month)][:6]))
 
     def tag_link(self, image):
         state = "changed" if image.changed else "missing" if image.status == "missing" else ""
@@ -265,6 +352,10 @@ them changes the digest.</li>
         exact = self.history.find(text)
         if exact:
             return redirect(image_url(exact.name))
+        name, digest = split_query(text)
+        copy = self.history.find(name) if digest and len(digest) == 64 else None
+        if copy and self.explained.of(copy.name) and self.about_copy(copy, "sha256:" + digest)[0] != "unknown":
+            return redirect(image_url(copy.name) + "?have=sha256:" + digest)
         found = self.history.search(text)
         name, digest = split_query(text)
         ask = fill('<a href="{url}">Ask for it on GitHub</a>',
@@ -282,6 +373,16 @@ them changes the digest.</li>
             title = f"“{name}” never had this digest in our recordings" if known else f"We do not check “{name}”"
             found = self.history.search("sha256:" + digest)
             intro = Safe("<p>These versions on our list had this digest:</p>")
+        elif digest and (known := [(c["image"], d) for c in self.explained.all for side in ("old_digest", "new_digest")
+                                   for d in (c[side], *c.get(side + "s", ())) if d.startswith("sha256:" + digest)]):
+            # Only Docker's archive saw it.
+            right = [k for k in known if not name or k[0].startswith(full_name(name.strip().lower()))]
+            image, whole = (right or known)[0]
+            address = image_url(image) + "?have=" + whole
+            if right:
+                return redirect(address)
+            title = f"“{name}” never had this digest, as far as we know"
+            intro = fill('<p>It was the content of <a href="{url}">{name}</a>.</p>', url=address, name=short_name(image))
         elif digest:
             title = "This digest was never seen"
             intro = Safe("<p>None of the versions we check pointed to it in any recording. We check only the "
@@ -307,7 +408,255 @@ them changes the digest.</li>
             return "It points to this digest now."
         return f"Last seen with this digest on {show_day(period['last_seen'])}."
 
-    def image(self, name):
+    def about_copy(self, image, digest):
+        """Is a copy with this digest old? Return (state, the changes that it has not got, do we see all that it misses)."""
+        changes, missed = self.explained.of(image.name), self.explained.missed_by(image.name, digest)
+        newest = next((p["digest"] for p in reversed(image.periods) if p["digest"]), None)  # also if the tag is gone now
+        if changes and (not newest or image.last_answer < changes[0]["noticed"]):
+            newest = changes[0]["new_digest"]  # Docker's archive was faster than our recordings
+        if digest == newest:
+            return "newest", [], True
+        if missed is None and digest not in {p["digest"] for p in image.periods}:
+            return "unknown", [], False
+        explained = self.explained.missed_by(image.name, newest) == []  # did somebody look inside the newest content?
+        if missed == [] and explained:
+            return "newest", [], True
+        return "old", missed or [], bool(missed) and explained and sees_all(missed)
+
+    def your_copy(self, image, digest):
+        """Answer the question: does my copy of this version miss something?"""
+        state, missed, complete = self.about_copy(image, digest) if inside.DIGEST.fullmatch(digest) else ("unknown", [], False)
+        if state == "unknown":
+            return Safe("")
+        if state == "newest":
+            return fill('<section class="copy"><h2>Your copy</h2><p class="verdict">It has the newest content that we know.</p>'
+                        '<p>{digest}{note}</p></section>', digest=show_digest(digest, long=True),
+                        note="" if digest in [p["digest"] for p in image.periods if p["digest"]][-1:] else
+                        " We looked only at the content for normal Intel and AMD computers. Other processor types can have newer content.")
+        numbered = [f for f in missing_fixes(missed) if f["id"]]
+        text = (f"It is old. Its packages lack fixes for {many(len(numbered), 'known security problem')}." if numbered else
+                "It is old, but we know of no security fix that it misses." if complete else
+                "It is old. We do not know which security fixes it misses.")
+        return fill('<section class="copy"><h2>Your copy</h2><p class="verdict changed">{text}</p><p>{digest}</p>'
+                    '<p>Get the new content with <code>docker pull {name}</code>, then create the container again. '
+                    'In Kubernetes, <a href="{policy}">a restart alone may keep the old copy</a>.{more}{came}</p>{list}</section>',
+                    text=text, digest=show_digest(digest, long=True), name=image.short, policy=PULL_POLICY,
+                    more=" There can be more security fixes than we see." if numbered and not complete else "",
+                    came=" These changes came after your copy:" if missed else "", list=inside_list(reversed(missed)) if missed else "")
+
+    def find_comparison(self, query):
+        """Find out what is between two contents: in the saved changes, or by looking inside now."""
+        given = [query.get(name, "")[:MAX_QUERY].strip() for name in ("image", "from", "to")]
+        try:
+            repository = inside.read_question(*given)
+        except ValueError as err:
+            return {"state": "refused", "reason": str(err)}
+        saved = self.explained.between(repository, *given[1:])
+        if saved:
+            return {"state": "saved", "changes": saved}
+        if not self.looker:
+            return {"state": "failed", "reason": "We have not saved this comparison. This website runs without looker.py, so it cannot look inside now."}
+        return ask_looker(self.looker, repository, *given[1:])
+
+    def compare(self, query):
+        """The page that links in pull requests lead to."""
+        if not any(query.get(name) for name in ("image", "from", "to")):
+            return page("Compare two contents", self.compare_form(query), self)
+        answer = self.find_comparison(query)
+        if answer["state"] == "saved":
+            changes = answer["changes"]
+            if len(changes) == 1:
+                return redirect(inside_url(changes[0]))
+            numbered = {f["id"] for f in missing_fixes(changes) if f["id"]}
+            return page("Compare two contents", fill(
+                "<h1>{number} between these two contents of {name}</h1><p class=\"verdict\">{text}</p>{list}",
+                number=many(len(changes), "change"), name=short_name(changes[0]["image"]), list=inside_list(changes),
+                text=(f"Together they contain fixes for {many(len(numbered), 'known security problem')}." if numbered else
+                      "We know of no security fix in them.") + ("" if sees_all(changes) else " There can be more than we see.")), self)
+        if answer["state"] == "done":
+            return self.inside_page({**answer["result"], "id": ""})
+        if answer["state"] == "working":
+            return page("Looking inside", fill(
+                '<h1>We are looking inside</h1><p class="verdict">This can take some minutes. The page loads again by itself.</p>'
+                "<p>We read the package lists of both contents and compare them.{line}</p>",
+                line=f" {many(answer['before_you'], 'question')} came before yours." if answer.get("before_you") else ""),
+                self, "202 Accepted", wait=True)
+        if answer["state"] == "busy":
+            return page("Please wait", fill("<h1>Many people ask at the moment</h1><p>Please load this page again in a minute.</p>"),
+                        self, "503 Service Unavailable")
+        return page("Compare two contents", self.compare_form(query, answer["reason"]), self,
+                    "400 Bad Request" if answer["state"] == "refused" else "502 Bad Gateway")
+
+    def compare_form(self, query, reason=""):
+        fields = join(fill('<p><label for="{key}">{label}</label><input id="{key}" name="{key}" value="{value}" placeholder="{example}" '
+                           'autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" required></p>',
+                           key=key, label=label, example=example, value=query.get(key, "")[:MAX_QUERY])
+                      for key, label, example in (("image", "Image", "postgres"), ("from", "Old digest", "sha256:…"),
+                                                  ("to", "New digest", "sha256:…")))
+        return fill("""<h1>What is different between two digests?</h1>
+{reason}
+<form class="compare" action="/compare">{fields}<button>Compare</button></form>
+<section><h2>Get this link in your pull requests</h2>
+<p>If you use Renovate, <a href="/renovate">one rule</a> adds a link to this explanation to each update that changes only
+the content. Your robots can read the same answer as JSON from <a href="/api">the API</a>. We say what changed. We never say that an update is safe, because
+nobody can know that for your program.</p></section>""", fields=fields,
+                    reason=fill('<p class="notice" role="alert">{reason}</p>', reason=reason) if reason else "")
+
+    # ----- when did a version appear? -----
+
+    def clock_checks(self):
+        """When did we last look at each image?"""
+        try:
+            return json.loads((self.folder / "seen" / "checks.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def find_seen(self, name):
+        """Return (full name, record). The record is None if we do not watch this image."""
+        try:
+            repository = inside.read_repository(name[:MAX_QUERY])
+            return repository, first_seen.read_record(self.folder, repository)
+        except (ValueError, OSError) as err:
+            return None, str(err)
+
+    def api_seen(self, name):
+        repository, record = self.find_seen(name)
+        if not repository or not record:
+            return as_json({"error": record or "We do not watch this image yet."}, "404 Not Found" if repository else "400 Bad Request")
+        return as_json({"image": repository, **record})
+
+    def seen(self, name):
+        """A page for people: when did we first see each version?"""
+        repository, record = self.find_seen(name)
+        if not repository or not record:
+            return self.not_found("We do not watch this image", name)
+        newest = sorted(record["seen"].items(), key=lambda item: item[1]["time"], reverse=True)
+        replaced = join(fill('<li><strong>{version}</strong> {time}: {old} <span aria-label="became">→</span> {new}</li>', version=version,
+                             time=show_time(new[1]), old=show_digest(old[0]), new=show_digest(new[0]))
+                        for version, lines in record.get("contents", {}).items() for old, new in zip(lines, lines[1:]))
+        rows = join(fill('<tr><td data-label="Version">{version}{gone}</td><td data-label="First seen">{time}</td>'
+                         '<td data-label="Not there">{before}</td><td data-label="Content">{digest}</td></tr>', version=version,
+                         gone=" (removed)" if version in record["gone"] else " (came back)" if about.get("came_back") else "",
+                         time=show_time(about["time"]),
+                         before=show_time(about["not_before"]) if about.get("not_before") else "",
+                         digest=show_digest(about["digest"]) if about["digest"] else "") for version, about in newest[:200])
+        table = fill("<table><thead><tr><th>Version</th><th>First seen</th><th>Still not there</th><th>Content</th></tr></thead>"
+                     "<tbody>{rows}</tbody></table>{more}", rows=rows, more=fill(
+                         "<p>These are the newest 200 of {all}. The JSON has all of them.</p>", all=f"{len(newest):,}")
+                     if len(newest) > 200 else "") if rows else Safe("<p>No new version has appeared since then.</p>")
+        return page(f"When did {repository} appear?", fill("""<h1>When did each version of {name} appear?</h1>
+<p class="lead">We look about once an hour since {since}. {number} versions already existed on that day, so we only know that they are
+at least that old.</p>
+<p>These are our own times. The real time is between “Still not there” and “First seen”. Nobody can change them in secret,
+because <a href="{source}/commits/main/data/seen/{name}.json">every change is public</a>.</p>
+{table}{replaced}<p><a href="/api/v1/seen/{name}">The same data as JSON</a></p>""", name=repository, since=show_time(record["watched_since"]),
+                    number=f"{len(record['known_at_start']):,}", source=SOURCE, table=table, replaced=fill(
+                        '<h2>Content that was replaced</h2><ul class="changes">{rows}</ul>', rows=replaced) if replaced else ""), self)
+
+    def renovate(self, query):
+        """How to use this project in Renovate."""
+        line = json.dumps({"extends": ["config:recommended", f"github>{SOURCE.partition('github.com/')[2]}//renovate/first-seen"]}, indent=2)
+        link = json.dumps({"packageRules": [{"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"], "changelogUrl":
+                          first_seen.COMPARE.replace("https://version-time-machine.duckdns.org", self.url)}]}, indent=2)
+        watched = join(fill('<li><a href="/seen/{name}">{name}</a></li>', name=name) for name in sorted(self.clock_checks()))
+        return page("For Renovate", fill("""<h1>Give your update robot the two facts it is missing</h1>
+<p class="lead">When only the content of a version changes, the pull request of Renovate does not say why. And for many images
+outside Docker Hub, Renovate cannot wait some days before it trusts a new version, because their registries do not say when a
+version appeared.</p>
+<h2>1. A link that explains the change</h2><p>This adds a link to our explanation to each pull request that changes only the
+digest. It changes nothing else. We can read public images from these registries: {registries}.</p>
+<pre tabindex="0">{link}</pre>
+<h2>2. Wait before new versions</h2><p class="notice"><strong>In test. Please do not use this part for real work yet.</strong>
+<a href="{source}/actions/workflows/renovate-test.yml">A test on GitHub</a> runs the real Renovate with it every day.</p>
+<p>Add one line to your <code>renovate.json</code>:</p><pre tabindex="0">{line}</pre>
+<ul class="how"><li>It changes only full versions such as <code>1.2.3</code> of the images in the list below, without those from
+Quay. Names such as <code>1.2</code> or <code>1.2.3-alpine</code> and all other images stay as they are.</li>
+<li>Renovate then waits 3 days before each new version of these images, even if your own setting is longer.</li>
+<li>We look about once an hour and write down when we first saw each version. This time can be late, but never too early. If
+somebody replaces the content of one of the newest versions, the waiting starts again.</li>
+<li>In the first 3 days after we start with an image, Renovate offers nothing new for it.</li>
+<li>Renovate reads plain files from GitHub, not from this server. If our hourly check stops, Renovate sees no new versions of
+these images and does not warn you.</li>
+<li>If we cannot look at one image for more than 2 days, it leaves the rule. Renovate then takes its new versions without our
+waiting time again.</li>
+<li>Your own rules for <code>docker</code> images must also name <code>custom.firstseen</code>, or they no longer match these
+images.</li>
+<li>If you pin digests: of images with very many versions, we know only the digests of about the newest 200. If you use an older
+one, Renovate warns that it could not look up a dependency, until you update it.</li>
+<li><strong>Try it in one repository first.</strong> If the files cannot be read, Renovate stops updating these images and may
+close its open pull requests for them.</li></ul>
+<section><h2>Images that we watch</h2>{list}<p>Yours is missing? <a href="{source}/issues/new">Ask for it on GitHub</a>.</p></section>""",
+                    line=line, link=link, source=SOURCE, registries=", ".join(sorted(inside.REGISTRIES)), list=fill('<ul class="watched">{w}</ul>', w=watched) if watched else
+                    Safe("<p>We have not started yet.</p>")), self)
+
+    def inside(self, name):
+        """One saved change."""
+        c = self.explained.by_id.get(name)
+        return self.inside_page(c) if c else self.not_found("We do not know this change")
+
+    def inside_page(self, c):
+        """What is different, why, and which security problems were fixed."""
+        short, system = short_name(c["image"]), (c.get("system") or {}).get("new")
+        reasons = join(fill("<li>{text}{link}</li>", text=r["text"], link=fill(
+            ' <a href="{url}">See the change</a>', url=r["link"]) if r["link"] else "") for r in c.get("reasons", []))
+        rows = join(fill('<tr><td data-label="Part">{name}{also}</td><td data-label="Before">{old}</td>'
+                         '<td data-label="After">{new}</td><td data-label="Fixes">{fixes}</td></tr>', name=g["name"],
+                         also=fill(' <small title="{all}">and {n} more from the same source</small>', n=len(g["packages"]) - 1,
+                                   all=", ".join(g["packages"])) if len(g["packages"]) > 1 else "",
+                         old=fill("<code>{v}</code>", v=g["old"]) if g["old"] else "not there",
+                         new=fill("<code>{v}</code>", v=g["new"]) if g["new"] else "removed", fixes=g["fixes"] or "")
+                    for g in c.get("groups", []))
+        problems = {}
+        for fix in c.get("fixes") or []:
+            problems.setdefault(fix["package"], []).append(fix)
+        fixes = join(fill('<h3>{package}</h3><p class="problems">{list}{more}</p>', package=package, list=join(
+            fill('<span{hot}>{link}</span> ', link=problem_link(f, system),
+                 hot=Safe(' class="attacked" title="Criminals already use this"') if f["attacked"] else "")
+            for f in found if f["id"]), more=(lambda n: f"{many(n, 'more problem')} without a public number" if n else "")(
+                sum(f["id"] is None for f in found))) for package, found in problems.items())
+        when = {"docker-archive": "First seen {time} in {archive}. The version number stayed the same.",
+                "recorder": "First seen {time} in our own recordings. The version number stayed the same."}.get(
+                    c["source"], "You asked us to compare two contents. We looked inside them {time}.")
+        built = c.get("built") or {}
+        settings = join(fill('<tr><td data-label="Setting">{name}</td><td data-label="Before"><code>{old}</code></td>'
+                             '<td data-label="After"><code>{new}</code></td></tr>', name=x["name"].replace("variable ", ""),
+                             old=str(x["old"] or "not set")[:200], new=str(x["new"] or "not set")[:200]) for x in c.get("settings") or [])
+        body = fill("""<p class="facts">{link}</p>
+<h1>What changed inside {name}</h1>
+<p class="verdict">{headline}</p>
+<p class="facts">{when}{built}</p>
+{why}{settings}{table}{fixes}
+<section><h2>Do you have the old copy?</h2>
+<p>Look at the digest of your copy. If it is the old one, nothing on your screen tells you, because the name is the same.</p>
+<dl><dt>Old content</dt><dd>{old}</dd><dt>New content</dt><dd>{new}</dd></dl></section>
+<section class="how"><h2>Read this carefully</h2>
+<ul><li>A fixed problem in a package does not prove that your program could be attacked through it.</li>
+<li>We compare the package lists that are published with the images, for {computers}. If there is no list, we read the
+packages from the image, but not for changes from Docker's archive.</li>
+<li>We look up security fixes only for packages of the system. A new version of another program can be a security update too.</li>
+<li>If the system inside is another release, we count only the problems that the lists of both releases name. There can be more.</li>
+<li>Security data, looked up {looked}: Debian Security Tracker; Ubuntu OVAL, © Canonical Ltd., CC BY-SA 4.0; Alpine secdb, CC BY-SA
+4.0; Red Hat Security Data, CC BY 4.0; CISA KEV. We selected and combined it. The result is under CC BY-SA 4.0:
+<a href="{source}/blob/main/data/LICENSE">all licences and links</a>.</li></ul></section>
+{json}""", name=short, headline=c["headline"], source=SOURCE,
+                    computers="normal Intel and AMD computers" if c.get("platform", "linux/amd64") == "linux/amd64" else c["platform"],
+                    link=fill('<a href="{url}">{name}</a>', url=image_url(c["image"]), name=short) if c["id"] else "",
+                    when=fill(when, time=show_time(c["noticed"]), archive=fill(
+                        '<a href="{url}">Docker\'s public archive</a>', url=f"{ARCHIVE}/commit/{c.get('commit')}")),
+                    built=(f" Old content built on {show_day(built['old'])}, new content on {show_day(built['new'])}."
+                           if built.get("old") and built.get("new") else ""),
+                    settings=fill("<h2>Settings that changed</h2><table><thead><tr><th>Setting</th><th>Before</th><th>After</th>"
+                                  "</tr></thead><tbody>{rows}</tbody></table>", rows=settings) if settings else "",
+                    json=fill('<p><a href="/api/v1/inside/{id}">The same data as JSON</a></p>', id=c["id"]) if c["id"] else "",
+                    why=fill("<h2>Why it was built again</h2><ul class=\"reasons\">{r}</ul>", r=reasons) if reasons else "",
+                    table=fill("<h2>What is different</h2><table><thead><tr><th>Part</th><th>Before</th><th>After</th>"
+                               "<th>Security fixes</th></tr></thead><tbody>{rows}</tbody></table>", rows=rows) if rows else "",
+                    fixes=fill("<h2>Security problems that the new packages fix</h2><p>The makers of the system list these for the whole package. Some can be in a part that this image does not contain.</p>{fixes}", fixes=fixes) if fixes else "",
+                    old=show_digest(c["old_digest"], long=True), new=show_digest(c["new_digest"], long=True),
+                    looked=show_time(c["looked_at"]) if c.get("looked_at") else "earlier")
+        return page(f"What changed inside {short}", body, self)
+
+    def image(self, name, query):
         name = name.partition("@")[0]
         image = self.history.find(name)
         if not image:
@@ -337,8 +686,11 @@ them changes the digest.</li>
         body = fill("""<h1>{name}</h1>
 <p class="verdict {state}">{verdict}</p>
 <p class="facts">{registry}. First check {first}. Last check {last}.{failed}{stopped}</p>
-{days}{now}{table}{others}
+{copy}{inside}{days}{now}{table}{others}
 <p><a href="{api}">The same data as JSON</a></p>""", name=image.short,
+                    copy=self.your_copy(image, query.get("have", "")),
+                    inside=fill("<h2>What changed inside</h2>{list}", list=inside_list(self.explained.of(image.name)))
+                    if self.explained.of(image.name) else "",
                     state="changed" if image.changed else "missing" if image.status == "missing" else "",
                     verdict=sum_up(image), registry=REGISTRIES.get(image.registry, image.registry),
                     first=show_time(image.first_checked), last=show_time(image.last_checked),
@@ -379,22 +731,26 @@ them changes the digest.</li>
         if number is None:
             return self.not_found("This page does not exist")
         start = (number - 1) * PAGE_SIZE
-        shown = h.changes[start:start + PAGE_SIZE]
+        # Changes with an explanation, and those that nobody has looked into yet.
+        open_ones = [c for c in h.changes
+                     if (c["image"], c["last_digest"], c["new_digest"]) not in self.explained.by_pair]
+        everything = sorted(self.explained.all + open_ones, key=lambda c: c["noticed"], reverse=True)
+        shown = everything[start:start + PAGE_SIZE]
         if number > 1 and not shown:
             return self.not_found("This page does not exist")
         if shown:
-            content = change_list(h, shown)
+            content = join(inside_list([c]) if "headline" in c else change_list(h, [c]) for c in shown)
         elif len(h.recordings) > 1:
             content = fill("<p>We compared {runs} recordings since {since} and found no change.</p>", runs=len(h.recordings), since=show_day(h.recordings[0]))
         else:
             content = Safe("<p>A change can be seen from the second recording on.</p>")
         newer = fill('<a href="/changes?page={n}">Newer</a> ', n=number - 1) if number > 1 else ""
         older = (fill('<a href="/changes?page={n}">Older</a>', n=number + 1)
-                 if len(h.changes) > start + PAGE_SIZE else "")
+                 if len(everything) > start + PAGE_SIZE else "")
         body = fill('<h1>{title}</h1><p>A change alone does not mean an attack. Most are normal rebuilds. '
-                    'Follow this list in a feed reader: <a href="/changes.atom">Atom feed</a>.</p>'
+                    'New changes also come as a feed: <a href="/changes.atom">Atom feed</a>.</p>'
                     '{content}<p class="pages">{newer}{older}</p>',
-                    title=many(len(h.changes), "change") + " found" if h.changes else "No changes found yet",
+                    title=many(len(everything), "change") + " found" if everything else "No changes found yet",
                     content=content, newer=newer, older=older)
         return page("Changes", body, self)
 
@@ -419,6 +775,25 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
 """, id=FEED_ID.urn, updated=updated, url=self.url, entries=entries)
         return "200 OK", "application/atom+xml; charset=utf-8", text.encode()
 
+    def check_example(self):
+        """An address that works: an old copy if we know one, otherwise any version on the list."""
+        known = [c for c in self.explained.all if c["image"] in self.history.images]
+        image = self.history.images[known[0]["image"]] if known else next(iter(self.history.images.values()), None)
+        name = image.short if image else "postgres:16.16"
+        digest = known[0]["old_digest"] if known else image.digest if image and image.digest else "sha256:" + "0" * 64
+        return f"/api/v1/check?image={quote(name, safe='/:')}&digest={digest}"
+
+    def seen_example(self):
+        names = sorted(self.clock_checks())
+        return "/api/v1/seen/" + names[0] if names else "/api/v1/status"
+
+    def compare_example(self):
+        change = next((c for c in self.explained.all if c["level"] != "unknown"), None)
+        if not change:
+            return "/api/v1/status"
+        name = short_name(change["image"]).rpartition(":")[0]
+        return f"/api/v1/compare?image={quote(name, safe='')}&from={change['old_digest']}&to={change['new_digest']}"
+
     def api_page(self, query):
         example = next(iter(self.history.images), "docker.io/library/postgres:16.16")
         parts = [
@@ -426,12 +801,23 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
              "Short names work too, such as postgres:16.16."),
             ("Search", "/api/v1/images?q=postgres",
              "Search by a part of the name or by digest. For one exact version, use the address above. Leave out q to get every image. Use limit (1 to 500) and offset for more."),
-            ("Changes, newest first", "/api/v1/changes", "Use limit (1 to 500) and offset for more."),
+            ("Changes, newest first", "/api/v1/changes", "Only changes between our own checks. What we found in Docker's archive "
+             "is in the next answer. Use limit (1 to 500) and offset for more."),
+            ("What changed inside", "/api/v1/inside", "Packages, security fixes and the reason for each change that we looked into. "
+             "Use limit (1 to 500) and offset for more."),
+            ("Does my copy miss security fixes?", self.check_example(),
+             "Give the version and the digest of your copy. The state is newest, old or unknown. If complete is false, there can "
+             "be more security fixes than we see, for example because the program itself has another version."),
+            ("What is between two digests?", self.compare_example(),
+             "For robots in pull requests. Ask again while the answer is 202. The marks are older, system, program, settings, "
+             "security, packages, nothing and unknown. No mark proves that the program is the same: \"packages\" can also be a new "
+             "version of the program itself, and we do not see a change in a file that is in no package list."),
+            ("When did a version appear?", self.seen_example(), "The time when we first saw each version of an image."),
             ("Is the recording healthy?", "/api/v1/status",
              "Shows the newest recording, the missing days and files that could not be read.")]
         body = fill("""<h1>Use the data in your own programs</h1>
-<p>The API is free, read-only and needs no key. Answers are JSON. All times are UTC. New data arrives twice a day, so
-asking more than once an hour gives you nothing new.</p>
+<p>The API is free, read-only and needs no key. Answers are JSON. All times are UTC. New data arrives twice a day, and the
+times of new versions about once an hour. So asking more than once an hour gives you nothing new.</p>
 {parts}
 <section><h2>What the words mean</h2>
 <dl><dt><code>periods</code></dt><dd>Times in which every check that worked gave the same answer, oldest first.</dd>
@@ -443,6 +829,8 @@ new content. The change happened between them.</dd>
 <code>appeared</code>. For a tag that returned, compare <code>last_digest</code> with <code>new_digest</code> to see
 if the content is different.</dd>
 <dt><code>days_without_answer</code></dt><dd>Days on which nothing certain is known. A change can hide there.</dd></dl>
+<p>The answers about security fixes contain data of other projects and are under CC BY-SA 4.0. Name the sources if you
+publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and links</a>.</p>
 <p>For the full raw data, copy the <a href="{source}/tree/main/data/daily">daily files from GitHub</a>.</p></section>""",
                     source=SOURCE, parts=join(fill(
                         '<section><h2>{title}</h2><pre tabindex="0">curl "{url}{path}"</pre><p>{text} '
@@ -482,6 +870,38 @@ if the content is different.</dd>
     def api_changes(self, query):
         return self.api_list("changes", self.history.changes, query, lambda change: change)
 
+    def api_inside(self, query):
+        return self.api_list("inside", self.explained.all, query, lambda change: change)
+
+    def api_one_inside(self, name):
+        change = self.explained.by_id.get(name)
+        return as_json(change) if change else as_json({"error": "We do not know this change. See /api/v1/inside."}, "404 Not Found")
+
+    def api_compare(self, query):
+        """For robots: ask until the state is "done". The marks say what kind of change it is."""
+        answer = self.find_comparison(query)
+        if answer["state"] == "saved":
+            changes = answer["changes"]
+            answer = {"state": "done", "marks": sorted({m for c in changes for m in c.get("marks", [c["level"]])}),
+                      "fixed": missing_fixes(changes), "changes": changes}
+        elif answer["state"] == "done":
+            result = answer["result"]
+            answer = {"state": "done", "marks": result.get("marks", []), "fixed": result.get("fixes") or [], "changes": [result]}
+        code = {"done": "200 OK", "working": "202 Accepted", "refused": "400 Bad Request", "busy": "503 Service Unavailable"}
+        return as_json(answer, code.get(answer["state"], "502 Bad Gateway"))
+
+    def api_check(self, query):
+        """Does this copy miss security fixes? The answer comes from the saved changes only."""
+        name, digest = query.get("image", "").partition("@")[0][:MAX_QUERY], query.get("digest", "")
+        image = self.history.find(name) if name else None
+        if not image or not inside.DIGEST.fullmatch(digest):
+            return as_json({"error": "Use image=postgres:16.16 and digest=sha256:... with a version from our list."},
+                           "400 Bad Request" if image or not name else "404 Not Found")
+        state, missed, complete = self.about_copy(image, digest)
+        return as_json({"image": image.name, "digest": digest, "platform": "linux/amd64", "state": state, "complete": complete,
+                        "missing_fixes": missing_fixes(missed), "missed_changes": [
+                            {key: c[key] for key in ("id", "noticed", "level", "headline")} for c in missed]})
+
     def api_list(self, name, items, query, show):
         limit = whole_number(query.get("limit", "100"), 1, 500)
         offset = whole_number(query.get("offset", "0"), 0, 10 ** 9)
@@ -517,6 +937,10 @@ if the content is different.</dd>
              {f'{{result="{result}"}}': number for result, number in checks.items()}),
             ("vtm_changes", "gauge", "Changes in the whole history.", {"": len(h.changes)}),
             ("vtm_missing_days", "gauge", "Days without any usable recording.", {"": len(h.missing_days(self.today))}),
+            ("vtm_explained_changes", "gauge", "Changes that we looked into.", {"": len(self.explained.all)}),
+            ("vtm_clock_images", "gauge", "Images whose new versions we write down.", {"": len(self.clock_checks())}),
+            ("vtm_clock_last_check_timestamp_seconds", "gauge", "Newest check for new versions. 0 means none.",
+             {"": max((int(parse_time(t).timestamp()) for t in self.clock_checks().values()), default=0)}),
             ("vtm_damaged_files", "gauge", "Recordings that could not be read.", {"": len(h.damaged)})]
         return "200 OK", "text/plain; version=0.0.4; charset=utf-8", write_metrics(numbers + self.visits.numbers())
 
@@ -525,11 +949,20 @@ if the content is different.</dd>
     def answer(self, path, query):
         pages = {"/": self.home, "/search": self.search, "/changes": self.changes, "/changes.atom": self.feed,
                  "/api": self.api_page, "/api/v1/images": self.api_images, "/api/v1/changes": self.api_changes,
-                 "/api/v1/status": self.api_status, "/healthz": self.health, "/metrics": self.metrics}
+                 "/api/v1/status": self.api_status, "/healthz": self.health, "/metrics": self.metrics,
+                 "/api/v1/inside": self.api_inside, "/api/v1/check": self.api_check,
+                 "/compare": self.compare, "/api/v1/compare": self.api_compare, "/renovate": self.renovate}
         if path in pages:
             return pages[path](query)
         if path.startswith("/image/"):
-            return self.image(path[len("/image/"):])
+            return self.image(path[len("/image/"):], query)
+        for start, show in (("/seen/", self.seen), ("/api/v1/seen/", self.api_seen)):
+            if path.startswith(start):
+                return show(path[len(start):])
+        if path.startswith("/inside/"):
+            return self.inside(path[len("/inside/"):])
+        if path.startswith("/api/v1/inside/"):
+            return self.api_one_inside(path[len("/api/v1/inside/"):])
         if path.startswith("/api/v1/images/"):
             return self.api_image(path[len("/api/v1/images/"):])
         if path == "/style.css":
@@ -571,6 +1004,11 @@ def write_metrics(numbers):
     return ("\n".join(lines) + "\n").encode()
 
 
+def sees_all(changes):
+    """Do we see every security fix in these changes?"""
+    return all(explain.complete(c.get("marks", ["unknown"]), c.get("groups", [])) for c in changes)
+
+
 def whole_number(text, least, most):
     if not (text.isascii() and text.isdigit() and len(text) < 12):
         return None
@@ -585,11 +1023,12 @@ def redirect(url):
     return "302 Found", TEXT, url.encode()  # app() copies the address into the Location header
 
 
-def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), check_every=30):
+def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), check_every=30, looker=None):
     """Make the web application. The settings can also come from the environment."""
-    folder = pathlib.Path(data or os.environ.get("VTM_DATA") or HERE / "data") / "daily"
+    folder = pathlib.Path(data or os.environ.get("VTM_DATA") or HERE / "data")
     site_url = (url or os.environ.get("VTM_URL") or "http://127.0.0.1:8321").rstrip("/")
-    store, visits = Store(folder, check_every), Visits()
+    looker = (looker or os.environ.get("VTM_LOOKER") or "").rstrip("/") or None
+    store, visits, saved = Store(folder / "daily", check_every), Visits(), ExplanationStore(folder / "inside", check_every)
 
     def app(environ, start_response):
         started = time.perf_counter()
@@ -604,7 +1043,7 @@ def create_app(data=None, url=None, now=lambda: datetime.now(timezone.utc), chec
         except ValueError:
             query = {}
         try:
-            code, kind, body = Site(store.current(), now(), site_url, visits).answer(path, query)
+            code, kind, body = Site(store.current(), now(), site_url, visits, saved.current(), looker, folder).answer(path, query)
         except Exception:  # show visitors a short message and keep the details in the log
             traceback.print_exc(file=sys.stderr)
             code, kind, body = "500 Internal Server Error", TEXT, b"Something went wrong.\n"
@@ -639,8 +1078,9 @@ def main():
     parser.add_argument("--port", type=int, default=8321)
     parser.add_argument("--data", type=pathlib.Path, default=HERE / "data")
     parser.add_argument("--url", help="the public address, for example https://example.dev")
+    parser.add_argument("--looker", help="the address of looker.py, for example http://127.0.0.1:8322")
     args = parser.parse_args()
-    app = create_app(args.data, args.url or f"http://{args.host}:{args.port}")
+    app = create_app(args.data, args.url or f"http://{args.host}:{args.port}", looker=args.looker)
     print(f"Open http://{args.host}:{args.port} (stop with Ctrl+C)")
     with make_server(args.host, args.port, app, Server, Handler) as server:
         try:

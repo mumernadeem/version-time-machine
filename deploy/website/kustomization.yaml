@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: website
 resources:
   - website.yaml
+  - looker.yaml
   - monitoring.yaml
 configMapGenerator:
   - name: website-dashboard

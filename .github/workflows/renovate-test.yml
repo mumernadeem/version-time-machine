@@ -1,0 +1,30 @@
+# Proves every day that the real Renovate waits with our rule file.
+name: Renovate test
+
+on:
+  push:
+    branches: [main]
+    paths: [first_seen.py, .github/renovate-test.sh, .github/workflows/renovate-test.yml]
+  pull_request:
+    paths: [first_seen.py, .github/renovate-test.sh, .github/workflows/renovate-test.yml]
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  waits:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The version that we read, and the newest one.
+        version: ["45.60.7", "latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh .github/renovate-test.sh "${{ matrix.version }}"

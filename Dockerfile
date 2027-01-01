@@ -6,6 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check --require-hashes -r requirements.txt
 COPY website.py history.py recorder.py style.css ./
+COPY explanations.py inside.py layers.py versions.py fixes.py explain.py describe.py looker.py first_seen.py ./
 USER 65533:65533
 EXPOSE 8321
 CMD ["gunicorn", "--bind", "0.0.0.0:8321", "--workers", "1", "--threads", "8", \

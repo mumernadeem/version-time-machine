@@ -4,7 +4,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths-ignore: ["data/**", "**.md"]
+    paths-ignore: ["data/**", "renovate/**", "**.md"]
   pull_request:
   workflow_dispatch:
 

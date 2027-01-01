@@ -4,18 +4,20 @@ set -u
 cd "$(dirname "$0")" || exit 1
 mkdir -p data
 
-# Never run two recordings at the same time.
+# Never run two recordings at the same time. If the hourly job is late, wait for it, because nobody can make a recording later.
 exec 9>data/lock
-if ! flock -n 9; then
-    echo "Another recording is still running."
+if ! flock -w 2400 9; then
+    echo "Another recording or the hourly check is still running."
     exit 1
 fi
+# If the server stopped in the middle of an upload, Git is still waiting there. First go back to the last good state.
+git rebase --abort 2>/dev/null
 
 python3 recorder.py run
 result=$?
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git add data/daily
+    git add data/daily || result=1
     if ! git diff --cached --quiet -- data/daily; then
         git commit -q -m "Recording $(date -u +%Y-%m-%dT%H:%MZ)" -- data/daily || result=1
     fi

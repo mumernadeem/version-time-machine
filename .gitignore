@@ -1,5 +1,7 @@
 data/history.db*
-data/recorder.log
+data/*.log
 data/lock
 __pycache__/
 alert_url.txt
+alert_url_hourly.txt
+data/cache/
