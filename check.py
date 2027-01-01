@@ -79,8 +79,11 @@ def find_state(registry, digest, newest, platform):
         if err.code != 404:
             raise
         return "old"  # the registry threw it away
-    # Perhaps only the image for another processor is new.
-    return "newest" if inside.image_of(content, newest, platform) == inside.image_of(before, digest, platform) else "old"
+    wanted = inside.images_of(content, newest, platform)
+    try:  # Perhaps only the image for another processor is new.
+        return "newest" if inside.images_of(before, digest, platform) == wanted else "old"
+    except inside.NoList:  # some makers upload a version step by step
+        raise inside.NoList(f"your copy has no image for {platform}, but the newest content has one") from None
 
 
 def check(image, digest, sources, platform, layers=None):
@@ -99,6 +102,8 @@ def check(image, digest, sources, platform, layers=None):
         old, new = (inside.read_build(registry, name, platform, layers) for name in (digest, result["newest"]))
         if (old.get("platform") or platform) != (new.get("platform") or platform):
             raise inside.NoList(f"your copy is for {old.get('platform') or platform}. Choose this with --platform")
+        if old["image_digest"] == new["image_digest"]:  # we compare only the first image, for example of linux/arm/v5
+            raise inside.NoList(f"only some of its images for {platform} are new")
         change = inside.compare(old, new)
         result["fixes"] = [] if change["partial"] else sources.between(old["system"], new["system"], change["packages"])
         result["story"] = explain.story(change, result["fixes"])
@@ -179,11 +184,16 @@ def main(argv=None):
     if args.json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
     old = [r for r in results if r["state"] == "old"]
-    missing = {f["id"] for r in old for f in r["fixes"] or [] if f["id"]}
+    missing = {f["id"] for r in old for f in r["fixes"] or []}  # None stands for those without a public number
     if not args.json:
         unknown, unclear = sum(r["state"] == "unknown" for r in results), sum(not r["complete"] for r in old)
-        print(f"\n{explain.many(len(results) - unknown, 'image')} checked. {len(old)} old under the same version name. "
-              f"{explain.many(len(missing), 'different security fix', 'different security fixes')} missing.")
+        fixes_missing = f"{explain.many(len(missing - {None}), 'different security fix', 'different security fixes')} missing."
+        if missing == {None}:
+            fixes_missing = "Security fixes without a public number are missing."
+        elif unclear and not missing:  # "0 missing" would be wrong if nobody could look them up
+            fixes_missing = "We do not know which security fixes are missing."
+        print(f"\n{explain.many(len(results) - unknown, 'image')} checked for {args.platform}. {len(old)} old under the same version name. "
+              f"{fixes_missing}")
         if unclear:
             print(f"For {unclear} of the {len(old)} old ones, more fixes can be missing than we see.")
         if unknown:

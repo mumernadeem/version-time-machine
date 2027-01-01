@@ -32,8 +32,13 @@ UBUNTU_FIX = re.compile(rb"comment=\"(\S+) source package in \S+, is affected an
 REDHAT_FIX = re.compile(rb'comment="(\S+) is earlier than ([^" ]+)"')
 REDHAT_PROBLEM = re.compile(rb'<reference ref_id="(CVE-\d{4}-\d{4,})"')
 KEEP_HOURS = 12
+ASK_AGAIN = 600  # seconds after a list could not be read
 # The Linux kernel does not run inside a container. Images only carry its header files.
 NOT_IN_A_CONTAINER = {"linux", "linux-libc-dev", "linux-headers", "kernel-headers"}
+
+
+class NotNow(RuntimeError):
+    """A public list cannot be read at the moment. That is not the fault of an image or of its registry."""
 
 
 class Fixes:
@@ -41,7 +46,8 @@ class Fixes:
 
     def __init__(self, folder, fetch=None, clock=time.time):
         self.folder, self.fetch, self.clock = folder, fetch or download, clock
-        self.loaded = {}
+        self.loaded, self.silent = {}, {}
+        self.after = 0  # do not use a list from before this time. The newest fix can be as new as the change that we explain
 
     def between(self, old_system, new_system, packages):
         """Return the problems that were fixed by these package changes, worst first.
@@ -121,26 +127,33 @@ class Fixes:
         raise failure
 
     def keep(self, name, read):
-        """Read a list at most twice a day. If the source does not answer, use the last copy."""
-        if name in self.loaded and self.clock() - self.loaded[name][0] < KEEP_HOURS * 3600:
+        """Read a list at most twice a day.
+
+        If its source is down, do not use an older copy. Many images are built again on the day when a fix comes out, and
+        an older list does not know this fix. We would say that the update brought none, and that would stay so for ever.
+        """
+        oldest = max(self.clock() - KEEP_HOURS * 3600, self.after)
+        if name in self.loaded and self.loaded[name][0] > oldest:
             return self.loaded[name][1]
         path = self.folder / f"{name}.json"
-        fresh = path.exists() and self.clock() - path.stat().st_mtime < KEEP_HOURS * 3600
-        if not fresh:
+        when = path.stat().st_mtime if path.exists() else None
+        if when is None or when <= oldest:
+            later = NotNow(f"one of the public security lists cannot be read now ({name})")
+            if name in self.silent and self.clock() - self.silent[name] < ASK_AGAIN:
+                raise later
             try:
                 data = read()
-            except (OSError, ValueError, KeyError, HTTPException) as err:
-                if not path.exists():
-                    if isinstance(err, (OSError, HTTPException)) and not isinstance(err, FileNotFoundError):
-                        # This is not the registry of the image, so nobody may blame the image.
-                        raise RuntimeError("one of the public security lists does not answer") from err
-                    raise
-            else:
-                self.folder.mkdir(parents=True, exist_ok=True)
-                draft = path.with_suffix(".part")
-                draft.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-                os.replace(draft, path)
-        self.loaded[name] = self.clock(), json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:  # nobody publishes this list
+                raise
+            except Exception as err:  # its source is down, it is incomplete, or somebody changed its format
+                self.silent[name] = self.clock()
+                raise later from err
+            self.folder.mkdir(parents=True, exist_ok=True)
+            draft = path.with_suffix(".part")
+            draft.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+            os.replace(draft, path)
+            when = self.clock()
+        self.loaded[name] = when, json.loads(path.read_text(encoding="utf-8"))
         return self.loaded[name][1]
 
     def read_debian(self):

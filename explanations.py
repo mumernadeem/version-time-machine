@@ -10,31 +10,63 @@ import time
 NEEDED = ("image", "old_digest", "new_digest", "noticed", "level", "headline", "source")
 
 
+def only_others(change):
+    """Did only other computers get new content: Windows, or another processor type such as RISC-V?
+
+    Then nothing is new for Linux on normal Intel and AMD computers. describe.py compares nothing in this case, so the
+    days of the two builds are not there.
+    """
+    return change.get("level") == "nothing" and "built" not in change
+
+
+def digests(change, side):
+    """All digests of the "old" or the "new" content. Docker's archive often saw the same content under several ones."""
+    return {change[side + "_digest"], *change.get(side + "_digests", ())}
+
+
+def without_gap(changes):
+    """Does each change begin with the content that the one before it brought? If not, one between them is not explained yet."""
+    return all(digests(before, "new") & digests(after, "old") for before, after in zip(changes, changes[1:]))
+
+
 class Explanations:
     """All explained changes, newest first."""
 
     def __init__(self, changes=()):
         self.all = sorted(changes, key=lambda c: c["id"])
         self.all.sort(key=lambda c: c["noticed"], reverse=True)
+        self.counted = [c for c in self.all if not only_others(c)]
         self.by_id = {c["id"]: c for c in self.all}
-        self.by_pair = {(c["image"], c["old_digest"], c["new_digest"]): c for c in self.all}
+        self.saved = {(c["image"], c["noticed"]) for c in self.all}  # which changes do we have? The same content can come again
         self.by_image = {}
-        for change in reversed(self.all):  # oldest first
+        # Oldest first. The archive ends where our own recordings begin, even if it noticed its last change some hours after us.
+        for change in sorted(reversed(self.all), key=lambda c: c["source"] != "docker-archive"):
             self.by_image.setdefault(change["image"], []).append(change)
 
     def of(self, image):
         return list(reversed(self.by_image.get(image, [])))
 
-    def missed_by(self, image, digest):
-        """Return the changes that a copy with this digest has not got, oldest first. None: we do not know this copy."""
+    def find(self, image, digest):
+        """Return the newest change with this content and all later changes, and on which side of it the content is."""
         changes = self.by_image.get(image, [])
-        # Look at the newest content first, because an old content can come back.
-        if changes and (digest == changes[-1]["new_digest"] or digest in changes[-1].get("new_digests", ())):
-            return []
-        for number in range(len(changes) - 1, -1, -1):
-            if digest == changes[number]["old_digest"] or digest in changes[number].get("old_digests", ()):
-                return changes[number:]
-        return None
+        for number in range(len(changes) - 1, -1, -1):  # the newest first, because an old content can come back
+            for side in ("new", "old"):
+                if digest in digests(changes[number], side):
+                    return changes[number:], side
+        return [], None
+
+    def missed_by(self, image, digest):
+        """Return the changes that a copy with this digest has not got, oldest first. None: we do not know this copy.
+
+        This is for Linux on normal Intel and AMD computers. The makers build the others at other times.
+        """
+        changes, side = self.find(image, digest)
+        return [c for c in changes[side == "new":] if not only_others(c)] if side else None
+
+    def knows_all_since(self, image, digest):
+        """Is every change after this content explained? Only then can we say that a copy misses nothing."""
+        changes, side = self.find(image, digest)
+        return bool(side) and without_gap(changes)
 
     def between(self, repository, old, new):
         """Return the saved changes that lead from one content to another, oldest first, or None."""
@@ -42,17 +74,16 @@ class Explanations:
         for image, changes in self.by_image.items():
             if image.rpartition(":")[0] != repository:
                 continue
-            starts = [n for n, c in enumerate(changes) if old == c["old_digest"] or old in c.get("old_digests", ())]
-            ends = [n for n, c in enumerate(changes) if new == c["new_digest"] or new in c.get("new_digests", ())]
-            ways = [changes[first:last + 1] for first in starts for last in ends if last >= first]
-            for way in ways:
-                if best is None or len(way) < len(best):
+            starts = [n for n, c in enumerate(changes) if old in digests(c, "old")]
+            ends = [n for n, c in enumerate(changes) if new in digests(c, "new")]
+            for way in (changes[first:last + 1] for first in starts for last in ends if last >= first):
+                if without_gap(way) and (best is None or len(way) < len(best)):
                     best = way
         return best
 
     def numbers(self, month=None):
         """Count for the start page. A security problem counts once, however many images had it."""
-        chosen = [c for c in self.all if not month or c["noticed"].startswith(month)]
+        chosen = [c for c in self.counted if not month or c["noticed"].startswith(month)]
         fixes = [{f["id"] for f in c.get("fixes") or [] if f["id"]} for c in chosen]
         return {"changes": len(chosen), "with_fixes": sum(map(bool, fixes)), "problems": len(set().union(*fixes)),
                 "systems": sum("system" in c.get("marks", ()) for c in chosen),

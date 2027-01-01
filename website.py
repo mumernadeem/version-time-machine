@@ -31,7 +31,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 import explain
 import first_seen
 import inside
-from explanations import ExplanationStore, missing_fixes
+from explanations import ExplanationStore, missing_fixes, only_others
 from history import Store, full_name, parse_time, short_name, split_query
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -186,12 +186,20 @@ def inside_list(changes):
     """A list of explained changes. Each one says in one sentence what it brought."""
     rows = [fill('<li><div><strong><a href="{url}">{name}</a></strong> <span class="level {level}">{label}</span> '
                  '<span class="when">{day}</span></div><p>{headline}</p>{parts}</li>',
-                 url=inside_url(c), name=short_name(c["image"]), level=c["level"], label=LEVELS.get(c["level"], ""),
+                 url=inside_url(c), name=short_name(c["image"]), level=c["level"],
+                 label="Other computers" if only_others(c) else LEVELS.get(c["level"], ""),
                  day=show_day(c["noticed"]), headline=c["headline"], parts=fill(
                      '<p class="parts">{parts}</p>', parts=join(fill(
                          '<span>{name}{count}</span> ', name=g["name"], count=fill(" <b>{n}</b>", n=g["fixes"]) if g["fixes"] else "")
                          for g in c.get("groups", [])[:6])) if c.get("groups") else "") for c in changes]
     return fill('<ul class="changes inside">{rows}</ul>', rows=join(rows))
+
+
+def count_problems(fixes):
+    """"2 known security problems", or those without a number, or an empty text."""
+    numbered = {f["id"] for f in fixes if f["id"]}
+    return many(len(numbered), "known security problem") if numbered else (
+        many(len(fixes), "security problem") + " without a public number" if fixes else "")
 
 
 def problem_link(fix, system):
@@ -283,11 +291,14 @@ class Site:
         since = show_day(h.recordings[0])
         title = (f"{changed:,} of {len(now):,} versions changed since {since}" if changed
                  else f"None of {len(now):,} versions has changed since {since}")
-        looked = self.looked_inside()
-        if looked:
+        month, listed = self.month_to_show()
+        looked = self.looked_inside(month, listed) if month else Safe("")
+        if month:
             title = "The version number stays the same. What is inside does not."
+        last = listed[0]["noticed"] if listed else ""  # the list of the month shows everything up to here
+        newest = [c for c in self.all_changes() if c["noticed"] > last and not only_others(c)][:5]
         recent = (fill('<section><h2>Newest changes</h2>{list}<p><a href="/changes">See every change</a></p></section>',
-                       list=change_list(h, h.changes[:5])) if h.changes else Safe(""))
+                       list=self.show_changes(newest)) if newest else Safe(""))
         rows = [fill('<li><h3>{name} <small>{registry}</small></h3><p>{tags}</p></li>',
                      name=images[0].short.rsplit(":", 1)[0],
                      registry=REGISTRIES.get(images[0].registry, images[0].registry),
@@ -312,13 +323,17 @@ them changes the digest.</li>
                     since=since)
         return page(NAME, body, self, search=False)
 
-    def looked_inside(self):
-        """The start of the front page: what the changes of the newest full month brought."""
-        if not self.explained.all:
-            return Safe("")
-        months = {c["noticed"][:7] for c in self.explained.all}
+    def month_to_show(self):
+        """The newest full month with explained changes, and its newest changes for the front page."""
+        months = {c["noticed"][:7] for c in self.explained.counted}
+        if not months:
+            return None, []
         # This month is not over yet, so show the one before.
         month = max((m for m in months if m < self.today.isoformat()[:7]), default=max(months))
+        return month, [c for c in self.explained.counted if c["noticed"].startswith(month)][:6]
+
+    def looked_inside(self, month, listed):
+        """The start of the front page: what the changes of one month brought."""
         n = self.explained.numbers(month)
         name = f"{date.fromisoformat(month + '-01'):%B %Y}"
         facts = [(n["changes"], "changes without a new version number"), (n["with_fixes"], "of them brought security fixes"),
@@ -326,17 +341,18 @@ them changes the digest.</li>
                  (n["systems"], "moved to another release of the system, as far as the lists show")]
         return fill("""<section><h2>What we found inside, {month}</h2>
 <dl class="numbers">{facts}</dl>
-<p>We found them in {versions} on our list. The makers of official images promise such rebuilds, and most are good news. But <strong>a copy from before the change stays old</strong>, and it shows the same version number. Kubernetes and Docker <a href="{policy}">do not download it again</a> by themselves.</p>
+<p>We found them in {versions} on our list. We count only what is new for Linux on normal Intel and AMD computers. The makers of official images promise such rebuilds, and most are good news. But <strong>a copy from before the change stays old</strong>, and it shows the same version number. Kubernetes and Docker <a href="{policy}">do not download it again</a> by themselves.</p>
 {list}
 <p><a href="/changes">See every change</a></p></section>
 <section><h2>Check your own copies</h2>
 <p>Search for a version together with its digest, such as <code>postgres:16.16@sha256:…</code>. Or check everything that
-runs in your cluster with <a href="{source}/blob/main/check.py">check.py</a> from our repository. It only reads.</p>
+runs in your cluster with <a href="{source}/blob/main/check.py">check.py</a> from our repository. It only reads. On ARM
+servers, add <code class="whole">--platform linux/arm64</code>.</p>
 <pre tabindex="0">git clone --depth 1 {source} &amp;&amp; cd version-time-machine
 kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, versions=many(n["versions"], "version"),
                     facts=join(fill("<div><dt>{text}</dt><dd>{number}</dd></div>", number=f"{number:,}", text=text)
                                for number, text in facts), policy=PULL_POLICY, source=SOURCE,
-                    list=inside_list([c for c in self.explained.all if c["noticed"].startswith(month)][:6]))
+                    list=inside_list(listed))
 
     def tag_link(self, image):
         state = "changed" if image.changed else "missing" if image.status == "missing" else ""
@@ -410,38 +426,49 @@ kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, v
 
     def about_copy(self, image, digest):
         """Is a copy with this digest old? Return (state, the changes that it has not got, do we see all that it misses)."""
+        # A version that left our list can have newer content by now.
+        newest_state = ("newest", [], True) if image.watched else ("unknown", [], False)
         changes, missed = self.explained.of(image.name), self.explained.missed_by(image.name, digest)
         newest = next((p["digest"] for p in reversed(image.periods) if p["digest"]), None)  # also if the tag is gone now
         if changes and (not newest or image.last_answer < changes[0]["noticed"]):
             newest = changes[0]["new_digest"]  # Docker's archive was faster than our recordings
         if digest == newest:
-            return "newest", [], True
+            return newest_state
         if missed is None and digest not in {p["digest"] for p in image.periods}:
             return "unknown", [], False
-        explained = self.explained.missed_by(image.name, newest) == []  # did somebody look inside the newest content?
+        # Did somebody look inside the newest content, and inside everything between this copy and the newest one?
+        explained = self.explained.missed_by(image.name, newest) == [] and self.explained.knows_all_since(image.name, digest)
         if missed == [] and explained:
-            return "newest", [], True
+            return newest_state
         return "old", missed or [], bool(missed) and explained and sees_all(missed)
 
     def your_copy(self, image, digest):
         """Answer the question: does my copy of this version miss something?"""
         state, missed, complete = self.about_copy(image, digest) if inside.DIGEST.fullmatch(digest) else ("unknown", [], False)
         if state == "unknown":
-            return Safe("")
+            if image.watched or not (digest == image.digest or self.explained.missed_by(image.name, digest) is not None):
+                return Safe("")
+            return fill('<section class="copy"><h2>Your copy</h2><p class="verdict">It was the newest content on {day}.</p>'
+                        '<p>{digest} We no longer check this version. So there can be newer content now.</p></section>',
+                        day=show_day(image.last_answer), digest=show_digest(digest, long=True))
+        only_linux = fill(' We looked only at Linux on normal Intel and AMD computers. {more}For others, use '
+                          '<a href="{source}/blob/main/check.py">check.py</a> with <code class="whole">--platform</code>.', source=SOURCE,
+                          more="Other computers can have newer content, and then the digest changes, too. " if state == "newest" else "")
         if state == "newest":
             return fill('<section class="copy"><h2>Your copy</h2><p class="verdict">It has the newest content that we know.</p>'
                         '<p>{digest}{note}</p></section>', digest=show_digest(digest, long=True),
-                        note="" if digest in [p["digest"] for p in image.periods if p["digest"]][-1:] else
-                        " We looked only at the content for normal Intel and AMD computers. Other processor types can have newer content.")
-        numbered = [f for f in missing_fixes(missed) if f["id"]]
-        text = (f"It is old. Its packages lack fixes for {many(len(numbered), 'known security problem')}." if numbered else
+                        note="" if digest in [p["digest"] for p in image.periods if p["digest"]][-1:] else only_linux)
+        problems = count_problems(missing_fixes(missed))
+        text = (f"It is old. Its packages lack fixes for {problems}." if problems else
                 "It is old, but we know of no security fix that it misses." if complete else
-                "It is old. We do not know which security fixes it misses.")
-        return fill('<section class="copy"><h2>Your copy</h2><p class="verdict changed">{text}</p><p>{digest}</p>'
+                "It is old. We do not know which security fixes it misses." if missed else
+                "There is newer content, but we have not looked inside all of it yet.")
+        return fill('<section class="copy"><h2>Your copy</h2><p class="verdict changed">{text}</p><p>{digest}{note}</p>'
                     '<p>Get the new content with <code>docker pull {name}</code>, then create the container again. '
                     'In Kubernetes, <a href="{policy}">a restart alone may keep the old copy</a>.{more}{came}</p>{list}</section>',
                     text=text, digest=show_digest(digest, long=True), name=image.short, policy=PULL_POLICY,
-                    more=" There can be more security fixes than we see." if numbered and not complete else "",
+                    note=only_linux if missed else " Perhaps nothing changed for your computer. Please look again later.",
+                    more=" There can be more security fixes than we see." if problems and not complete else "",
                     came=" These changes came after your copy:" if missed else "", list=inside_list(reversed(missed)) if missed else "")
 
     def find_comparison(self, query):
@@ -467,11 +494,11 @@ kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, v
             changes = answer["changes"]
             if len(changes) == 1:
                 return redirect(inside_url(changes[0]))
-            numbered = {f["id"] for f in missing_fixes(changes) if f["id"]}
+            problems = count_problems(missing_fixes(changes))
             return page("Compare two contents", fill(
                 "<h1>{number} between these two contents of {name}</h1><p class=\"verdict\">{text}</p>{list}",
                 number=many(len(changes), "change"), name=short_name(changes[0]["image"]), list=inside_list(changes),
-                text=(f"Together they contain fixes for {many(len(numbered), 'known security problem')}." if numbered else
+                text=(f"Together they contain fixes for {problems}." if problems else
                       "We know of no security fix in them.") + ("" if sees_all(changes) else " There can be more than we see.")), self)
         if answer["state"] == "done":
             return self.inside_page({**answer["result"], "id": ""})
@@ -639,7 +666,7 @@ packages from the image, but not for changes from Docker's archive.</li>
 4.0; Red Hat Security Data, CC BY 4.0; CISA KEV. We selected and combined it. The result is under CC BY-SA 4.0:
 <a href="{source}/blob/main/data/LICENSE">all licences and links</a>.</li></ul></section>
 {json}""", name=short, headline=c["headline"], source=SOURCE,
-                    computers="normal Intel and AMD computers" if c.get("platform", "linux/amd64") == "linux/amd64" else c["platform"],
+                    computers="Linux on normal Intel and AMD computers" if c.get("platform", "linux/amd64") == "linux/amd64" else c["platform"],
                     link=fill('<a href="{url}">{name}</a>', url=image_url(c["image"]), name=short) if c["id"] else "",
                     when=fill(when, time=show_time(c["noticed"]), archive=fill(
                         '<a href="{url}">Docker\'s public archive</a>', url=f"{ARCHIVE}/commit/{c.get('commit')}")),
@@ -725,21 +752,26 @@ packages from the image, but not for changes from Docker's archive.</li>
                     '<p>{gaps}</p>', part=f", last {SHOWN_DAYS} days" if len(days) > SHOWN_DAYS else "",
                     cells=cells, key=key, gaps=gaps)
 
+    def all_changes(self):
+        """Newest first: changes with an explanation, and those that nobody has looked into yet."""
+        open_ones = [c for c in self.history.changes if (c["image"], c["noticed"]) not in self.explained.saved]
+        return sorted(self.explained.all + open_ones, key=lambda c: c["noticed"], reverse=True)
+
+    def show_changes(self, changes):
+        return join(inside_list([c]) if "headline" in c else change_list(self.history, [c]) for c in changes)
+
     def changes(self, query):
         h = self.history
         number = whole_number(query.get("page", "1"), 1, 10 ** 6)
         if number is None:
             return self.not_found("This page does not exist")
         start = (number - 1) * PAGE_SIZE
-        # Changes with an explanation, and those that nobody has looked into yet.
-        open_ones = [c for c in h.changes
-                     if (c["image"], c["last_digest"], c["new_digest"]) not in self.explained.by_pair]
-        everything = sorted(self.explained.all + open_ones, key=lambda c: c["noticed"], reverse=True)
+        everything = self.all_changes()
         shown = everything[start:start + PAGE_SIZE]
         if number > 1 and not shown:
             return self.not_found("This page does not exist")
         if shown:
-            content = join(inside_list([c]) if "headline" in c else change_list(h, [c]) for c in shown)
+            content = self.show_changes(shown)
         elif len(h.recordings) > 1:
             content = fill("<p>We compared {runs} recordings since {since} and found no change.</p>", runs=len(h.recordings), since=show_day(h.recordings[0]))
         else:
@@ -747,9 +779,12 @@ packages from the image, but not for changes from Docker's archive.</li>
         newer = fill('<a href="/changes?page={n}">Newer</a> ', n=number - 1) if number > 1 else ""
         older = (fill('<a href="/changes?page={n}">Older</a>', n=number + 1)
                  if len(everything) > start + PAGE_SIZE else "")
+        others = len(self.explained.all) - len(self.explained.counted)
         body = fill('<h1>{title}</h1><p>A change alone does not mean an attack. Most are normal rebuilds. '
-                    'New changes also come as a feed: <a href="/changes.atom">Atom feed</a>.</p>'
+                    'New changes also come as a feed: <a href="/changes.atom">Atom feed</a>.{others}</p>'
                     '{content}<p class="pages">{newer}{older}</p>',
+                    others=f" Changes only for Windows or other processor types, such as ARM: {others:,}. The start page and the reports do not count "
+                    "them." if others else "",
                     title=many(len(everything), "change") + " found" if everything else "No changes found yet",
                     content=content, newer=newer, older=older)
         return page("Changes", body, self)
@@ -777,7 +812,7 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
 
     def check_example(self):
         """An address that works: an old copy if we know one, otherwise any version on the list."""
-        known = [c for c in self.explained.all if c["image"] in self.history.images]
+        known = [c for c in self.explained.counted if c["image"] in self.history.images]
         image = self.history.images[known[0]["image"]] if known else next(iter(self.history.images.values()), None)
         name = image.short if image else "postgres:16.16"
         digest = known[0]["old_digest"] if known else image.digest if image and image.digest else "sha256:" + "0" * 64
@@ -788,7 +823,7 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
         return "/api/v1/seen/" + names[0] if names else "/api/v1/status"
 
     def compare_example(self):
-        change = next((c for c in self.explained.all if c["level"] != "unknown"), None)
+        change = next((c for c in self.explained.counted if c["level"] != "unknown"), None)
         if not change:
             return "/api/v1/status"
         name = short_name(change["image"]).rpartition(":")[0]
@@ -806,11 +841,15 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
             ("What changed inside", "/api/v1/inside", "Packages, security fixes and the reason for each change that we looked into. "
              "Use limit (1 to 500) and offset for more."),
             ("Does my copy miss security fixes?", self.check_example(),
-             "Give the version and the digest of your copy. The state is newest, old or unknown. If complete is false, there can "
-             "be more security fixes than we see, for example because the program itself has another version."),
+             "Give the version and the digest of your copy. The state is newest, old or unknown. It is also unknown if we no longer "
+             "check this version. last_answer is the time when we last saw the newest content. If complete is false, there can "
+             "be more security fixes than we see, for example because the program itself has another version. If the state is old "
+             "without missed changes, there is newer content that we have not looked into yet. The answer is for Linux on normal "
+             "Intel and AMD computers. For other computers, use check.py with --platform."),
             ("What is between two digests?", self.compare_example(),
              "For robots in pull requests. Ask again while the answer is 202. The marks are older, system, program, settings, "
-             "security, packages, nothing and unknown. No mark proves that the program is the same: \"packages\" can also be a new "
+             "security, packages, nothing and unknown. The answer is for Linux on normal Intel and AMD computers. So the mark nothing "
+             "can also mean that only Windows or other processor types, such as ARM, got new content. No mark proves that the program is the same: \"packages\" can also be a new "
              "version of the program itself, and we do not see a change in a file that is in no package list."),
             ("When did a version appear?", self.seen_example(), "The time when we first saw each version of an image."),
             ("Is the recording healthy?", "/api/v1/status",
@@ -882,7 +921,8 @@ publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and l
         answer = self.find_comparison(query)
         if answer["state"] == "saved":
             changes = answer["changes"]
-            answer = {"state": "done", "marks": sorted({m for c in changes for m in c.get("marks", [c["level"]])}),
+            marks = {m for c in changes for m in c.get("marks", [c["level"]])}
+            answer = {"state": "done", "marks": sorted(marks - {"nothing"} or marks),  # "nothing" is only right if it is alone
                       "fixed": missing_fixes(changes), "changes": changes}
         elif answer["state"] == "done":
             result = answer["result"]
@@ -898,7 +938,8 @@ publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and l
             return as_json({"error": "Use image=postgres:16.16 and digest=sha256:... with a version from our list."},
                            "400 Bad Request" if image or not name else "404 Not Found")
         state, missed, complete = self.about_copy(image, digest)
-        return as_json({"image": image.name, "digest": digest, "platform": "linux/amd64", "state": state, "complete": complete,
+        return as_json({"image": image.name, "digest": digest, "platform": "linux/amd64", "last_answer": image.last_answer,
+                        "state": state, "complete": complete,
                         "missing_fixes": missing_fixes(missed), "missed_changes": [
                             {key: c[key] for key in ("id", "noticed", "level", "headline")} for c in missed]})
 
@@ -1006,7 +1047,15 @@ def write_metrics(numbers):
 
 def sees_all(changes):
     """Do we see every security fix in these changes?"""
-    return all(explain.complete(c.get("marks", ["unknown"]), c.get("groups", [])) for c in changes)
+    gone = set()
+    for group in (group for change in changes for group in change.get("groups", [])):
+        if group["kind"] == "added" and gone.intersection(group["packages"]):
+            return False  # it went away and came back with another version. No change shows the fixes between the two
+        if group["kind"] == "removed":
+            gone.update(group["packages"])
+    # If one of several changes brought older packages, we cannot add up the fixes exactly.
+    return all(explain.complete(c.get("marks", ["unknown"]), c.get("groups", [])) for c in changes) and not (
+        len(changes) > 1 and any("older" in c.get("marks", ()) for c in changes))
 
 
 def whole_number(text, least, most):

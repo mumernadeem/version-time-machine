@@ -200,20 +200,25 @@ def read_without_list(registry, digest, image_digest, manifest, folder):
             "platform": f"{config['os']}/{config.get('architecture')}" if digest == image_digest and config.get("os") else None}
 
 
-def image_of(content, digest, platform):
-    """One digest often stands for several images, one for each processor type. Return the digest of the one that we want."""
-    return find_platform(content["manifests"], platform)["digest"] if "manifests" in content else digest
+def images_of(content, digest, platform):
+    """One digest often stands for several images. Return the digests of those for one platform."""
+    return {entry["digest"] for entry in find_platforms(content["manifests"], platform)} if "manifests" in content else {digest}
+
+
+def find_platforms(manifests, platform):
+    """Find the images for a platform such as linux/amd64 or linux/arm/v7. Windows has one for each of its releases."""
+    system, _, rest = platform.partition("/")
+    processor, _, variant = rest.partition("/")
+    found = [entry for entry in manifests if entry.get("platform") and
+             (entry["platform"].get("os"), entry["platform"].get("architecture")) == (system, processor)]
+    exact = [entry for entry in found if (entry["platform"].get("variant") or "") == variant]
+    if not exact and (variant or not found):
+        raise NoList(f"this version has no image for {platform}")
+    return exact or found  # "linux/arm" alone means v5, v6 and v7
 
 
 def find_platform(manifests, platform):
-    system, _, rest = platform.partition("/")
-    processor, _, variant = rest.partition("/")
-    for entry in manifests:
-        found = entry.get("platform") or {}
-        if (found.get("os"), found.get("architecture")) == (system, processor) and (
-                not variant or found.get("variant") == variant):
-            return entry
-    raise NoList(f"this version has no image for {platform}")
+    return find_platforms(manifests, platform)[0]
 
 
 def make_build(digest, image_digest, sbom, record, config=None):

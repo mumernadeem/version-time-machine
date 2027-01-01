@@ -10,11 +10,14 @@ import tempfile
 import unittest
 import urllib.error
 from datetime import datetime, timezone
+from unittest import mock
 
 import describe
 import explanations
+import fixes
 import inside
 import layers
+import report
 import website
 from test_inside import NEW, OLD, FakeRegistry, Security, deb
 
@@ -51,6 +54,12 @@ class Base(unittest.TestCase):
     def saved(self):
         return sorted((self.folder / "inside").glob("*/*.json"))
 
+    def only_others(self, digest):
+        """The same content for Intel and AMD under another digest, because another processor type got new content."""
+        index = json.loads(self.server.files[digest])
+        index["manifests"].append({"digest": "sha256:" + "9" * 64, "platform": {"os": "linux", "architecture": "s390x"}})
+        return self.server.add(index)
+
 
 class Describe(Base):
     def test_a_recorded_change_is_explained_once(self):
@@ -77,13 +86,33 @@ class Describe(Base):
         self.assertEqual(self.run_describe()[0], 0)
         self.assertEqual(len(self.saved()), 1)
 
-    def test_an_alarm_if_nothing_works(self):
+    def record_many(self, number):
         for day, digest in (("2027-01-03", self.old), ("2027-01-04", self.new)):
             (self.folder / "daily").mkdir(exist_ok=True)
-            lines = [f"{day}T00:17:05Z,docker.io/library/shop:1.{n},found,{digest}," for n in range(5)]
+            lines = [f"{day}T00:17:05Z,docker.io/library/shop:1.{n},found,{digest}," for n in range(number)]
             (self.folder / "daily" / f"{day}T001700Z.csv").write_text("\n".join(["checked_at,image,status,digest,error", *lines, ""]), encoding="utf-8")
+
+    def test_an_alarm_if_nothing_works(self):
+        self.record_many(5)
         self.server.files = {self.old: b"broken"}
         self.assertEqual(self.run_describe()[0], 1)
+
+    def test_a_list_that_is_down_does_not_stop_the_others(self):
+        """Debian's list is down, and the changes that wait for it come first. Those of other systems must still get their turn."""
+        self.record_many(4)
+        down = fixes.NotNow("one of the public security lists cannot be read now (debian)")
+        with mock.patch.object(self.sources, "between", side_effect=[down, down, [], []]):
+            screen = self.run_describe(most=1)[1]
+        self.assertIn("The rest follows next time.\nLooked inside 1 change, 2 failed.", screen)
+        with mock.patch.object(self.sources, "between", side_effect=RuntimeError("too few free requests left at this registry")):
+            self.assertIn("Looked inside 0 changes, 1 failed.", self.run_describe(most=1)[1])  # here, the limit counts
+
+    def test_a_list_must_be_newer_than_the_change(self):
+        """The makers can build an image again some minutes after a fix came out. A list from this morning does not know it."""
+        csv_file(self.folder, "2027-01-03", self.old)
+        csv_file(self.folder, "2027-01-04", self.new)
+        self.run_describe()
+        self.assertEqual(self.sources.after, datetime(2027, 1, 4, 0, 17, 5, tzinfo=timezone.utc).timestamp())
 
     def test_we_give_up_after_many_tries(self):
         csv_file(self.folder, "2027-01-03", self.old)
@@ -140,14 +169,44 @@ class Describe(Base):
         self.assertEqual(json.loads(self.saved()[0].read_text(encoding="utf-8"))["level"], "unknown")
 
     def test_only_another_processor_type_changed(self):
-        index = json.loads(self.server.files[self.old])
-        index["manifests"].append({"digest": "sha256:" + "9" * 64, "platform": {"os": "linux", "architecture": "s390x"}})
         csv_file(self.folder, "2027-01-03", self.old)
-        csv_file(self.folder, "2027-01-04", self.server.add(index))
+        csv_file(self.folder, "2027-01-04", self.only_others(self.old))
         self.run_describe()
         change = json.loads(self.saved()[0].read_text(encoding="utf-8"))
         self.assertEqual((change["level"], change["fixes"]), ("nothing", []))
-        self.assertIn("Only other processor types", change["headline"])
+        self.assertIn("Only Windows, other processor types", change["headline"])
+
+    def test_a_version_that_its_makers_upload_step_by_step(self):
+        """At first, there is only the image for another processor. So not "this version", only this content has none for us."""
+        first = self.server.add({"manifests": [{"digest": "sha256:" + "9" * 64, "platform": {"os": "linux", "architecture": "s390x"}}]})
+        for day, digest in (("2027-01-03", first), ("2027-01-04", self.new), ("2027-01-05", first)):
+            csv_file(self.folder, day, digest)
+        self.run_describe()
+        found = {c["noticed"][:10]: c["headline"] for c in (json.loads(p.read_text(encoding="utf-8")) for p in self.saved())}
+        self.assertEqual(found, {"2027-01-04": "We cannot look inside, because the old content has no image for linux/amd64.",
+                                 "2027-01-05": "We cannot look inside, because the new content has no image for linux/amd64."})
+
+    def test_the_same_change_again(self):
+        """The makers went back and then forward again. This is a third change, although its two digests are the first ones."""
+        for day, digest in (("01-02", self.old), ("01-03", self.new), ("01-04", self.old), ("01-05", self.new), ("02-06", self.old), ("02-07", self.new)):
+            csv_file(self.folder, f"2027-{day}", digest)
+        self.run_describe()
+        self.assertEqual(sorted(json.loads(p.read_text(encoding="utf-8"))["noticed"][5:10] for p in self.saved()),
+                         ["01-03", "01-04", "01-05", "02-06", "02-07"])
+        self.assertEqual(len({path.stem for path in self.saved()}), 5)  # each one has its own page
+        self.assertIn("Looked inside 0 changes, 0 failed.", self.run_describe()[1])
+        self.assertEqual(len(self.saved()), 5)
+
+    def test_a_screen_that_does_not_know_every_letter(self):
+        """The arrow in "1.0 → 1.1" stopped the job after the first change, for example with a file on Windows."""
+        for module, name in ((layers, "MAX_IMAGE"), (layers, "MAX_TEXT"), (layers, "MAX_SECONDS"), (inside, "MAX_FILE")):
+            self.addCleanup(setattr, module, name, getattr(module, name))  # main() allows more than the website
+        screen = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        with contextlib.redirect_stdout(screen), mock.patch.multiple(
+                describe, right_time=lambda: None, run=lambda *_: print("shop:1.0: 1.0 → 1.1") or 0):
+            self.assertEqual(describe.main(["run", "--data", str(self.folder)]), 0)
+        screen.seek(0)
+        self.assertEqual(screen.read().strip(), "shop:1.0: 1.0 ? 1.1")
 
     def test_the_limit(self):
         csv_file(self.folder, "2027-01-03", self.old)
@@ -208,20 +267,73 @@ $ docker pull shop@{attached}
         self.git("add", ".")
         self.git("commit", "-q", "-m", day, day=day)
 
-    def test_old_changes_from_the_archive(self):
+    def archive_of(self, *days):
         self.clone = self.folder / "repo-info"
         self.clone.mkdir()
         self.git("init", "-q")
-        self.write("2026-11-20", self.old)
+        for day, digest in days:
+            self.write(day, digest)
+
+    def import_archive(self, since="2026-12-01"):
+        with contextlib.redirect_stdout(io.StringIO()) as screen, contextlib.redirect_stderr(screen):
+            code = describe.archive(self.folder, self.clone, [IMAGE, "quay.io/x/y:1"], since, self.sources,
+                                    describe.Builds(self.folder / "cache"), 0, lambda: NOW)
+        return code, screen.getvalue()
+
+    def test_a_fault_of_the_network_does_not_stop_the_import(self):
+        self.archive_of(("2026-11-20", self.old), ("2026-12-10", self.new), ("2026-12-20", self.server.build(NEW, commit="d" * 40)))
+        attached = json.loads(self.server.files[json.loads(self.server.files[self.old])["manifests"][1]["digest"]])
+        sbom = attached["layers"][2]["digest"]
+        good, self.server.files[sbom] = self.server.files[sbom], b"half"
+        code, screen = self.import_archive()
+        self.assertEqual((code, [json.loads(p.read_text(encoding="utf-8"))["noticed"][:10] for p in self.saved()]), (1, ["2026-12-20"]))
+        self.assertIn("Looked inside 1 archived change, 1 failed. Start it again to try those again.", screen)
+        self.server.files[sbom] = good
+        self.assertEqual(self.import_archive(), (0, "2026-12-10 shop:1.0: The updated packages contain fixes for 2 known security problems. "
+                                                    "Criminals already use 1 of them. 1 more fix has no public number yet.\n"
+                                                    "Looked inside 1 archived change, 0 failed.\n"))
+
+    def test_the_archive_ends_where_our_own_recordings_begin(self):
+        """Otherwise one change counts twice, because Docker's archive and we often see different digests of the same content."""
+        last = self.server.build(NEW, commit="d" * 40)
+        self.archive_of(("2026-11-20", self.old), ("2026-12-10", self.new), ("2026-12-20", last))
+        for day, digest, days in (
+                ("2026-12-05", self.old, []),                              # we saw both changes ourselves
+                ("2026-12-10", self.new, ["2026-12-10"]),                  # the archive was some hours late
+                ("2026-12-12", self.new, ["2026-12-10"]),
+                ("2026-12-22", last, ["2026-12-10", "2026-12-20"]),
+                ("2026-12-22", self.old, ["2026-12-10", "2026-12-20"]),    # old content came back after all that
+                ("2026-12-05", self.only_others(last), ["2026-12-10", "2026-12-20"])):  # the archive does not know it
+            with self.subTest(day=day, digest=digest[:19]):
+                shutil.rmtree(self.folder / "daily", ignore_errors=True)
+                shutil.rmtree(self.folder / "inside", ignore_errors=True)
+                csv_file(self.folder, day, digest)
+                self.import_archive()
+                self.assertEqual(sorted(json.loads(p.read_text(encoding="utf-8"))["noticed"][:10] for p in self.saved()), days)
+
+    def test_the_archive_knows_our_first_content_under_another_digest(self):
+        self.archive_of(("2026-11-20", self.old), ("2026-12-10", self.new), ("2026-12-20", self.server.build(NEW, commit="d" * 40)))
+        csv_file(self.folder, "2026-12-12", self.only_others(self.new))
+        with contextlib.redirect_stdout(io.StringIO()):
+            describe.collect(self.folder, describe.Builds(self.folder / "cache"), 10)  # hourly.sh does this
+        self.import_archive()
+        self.assertEqual([json.loads(p.read_text(encoding="utf-8"))["noticed"][:10] for p in self.saved()], ["2026-12-10"])
+
+    def test_a_second_import_from_an_earlier_day(self):
+        """It knows an earlier digest of the first content. So the same change would get another name and count twice."""
+        self.archive_of(("2026-11-20", self.old), ("2026-12-02", self.only_others(self.old)), ("2026-12-10", self.new))
+        self.import_archive("2026-12-05")
+        names = self.saved()
+        self.assertEqual(self.import_archive("2026-12-01")[1], "Looked inside 0 archived changes, 0 failed.\n")
+        self.assertEqual((len(names), self.saved()), (1, names))
+
+    def test_old_changes_from_the_archive(self):
         # The same content for our processor type under another list: not a change, but somebody may have it.
         index = json.loads(self.server.files[self.old])
         index["note"] = "arm changed"
         second = self.server.add(index)
-        self.write("2026-12-02", second)
-        self.write("2026-12-10", self.new)
-        with contextlib.redirect_stdout(io.StringIO()):
-            describe.archive(self.folder, self.clone, [IMAGE, "quay.io/x/y:1"], "2026-12-01", self.sources,
-                             describe.Builds(self.folder / "cache"), 0, lambda: NOW)
+        self.archive_of(("2026-11-20", self.old), ("2026-12-02", second), ("2026-12-10", self.new))
+        self.import_archive()
         self.assertEqual([p.name[:8] for p in self.saved()], ["shop-1.0"])
         change = json.loads(self.saved()[0].read_text(encoding="utf-8"))
         self.assertEqual((change["noticed"], change["source"]), ("2026-12-10T05:00:00Z", "docker-archive"))
@@ -253,18 +365,21 @@ class Pages(Base):
         for path, texts in {
                 "/": ["The version number stays the same", "January 2027", "The updated packages contain fixes for 2 known security problems.",
                       "was removed since 3 Jan 2027"],
-                "/api": ["Only changes between our own checks", "about once an hour", "/blob/main/data/LICENSE"],
+                "/api": ["Only changes between our own checks", "about once an hour", "/blob/main/data/LICENSE",
+                         "So the mark nothing can also mean that only Windows or other processor types, such as ARM, got new content."],
                 "/changes": ["1 change found", f"/inside/{self.id}"],
                 f"/image/{IMAGE}": ["What changed inside", "Security fixes"],
                 f"/inside/{self.id}": ["What changed inside shop:1.0", "openssl", "and 1 more from the same source",
                                        "https://security-tracker.debian.org/tracker/CVE-2026-9002", 'class="attacked"',
-                                       "1 more problem without a public number", "in our own recordings", "/blob/main/data/LICENSE"]}.items():
+                                       "1 more problem without a public number", "in our own recordings", "/blob/main/data/LICENSE",
+                                       "published with the images, for Linux on normal Intel and AMD computers."]}.items():
             code, body, _ = self.get(path)
             with self.subTest(path=path):
                 self.assertEqual(code, "200")
                 for text in texts:
                     self.assertIn(text, body)
         self.assertEqual(self.get("/inside/nothing")[0], "404")
+        self.assertNotIn("Changes only for Windows", self.get("/changes")[1])
 
     def test_your_copy(self):
         code, _, headers = self.get("/search", f"q=shop:1.0@{self.old}")
@@ -283,7 +398,74 @@ class Pages(Base):
         for digest, hint in ((first, True), (self.new, False)):
             body = self.get(f"/image/{IMAGE}", f"have={digest}")[1]
             self.assertIn("It has the newest content that we know.", body)
-            self.assertEqual("Other processor types can have newer content." in body, hint)
+            self.assertEqual("We looked only at Linux on normal Intel and AMD computers." in body, hint)
+
+    def test_only_other_processor_types_got_new_content(self):
+        """About half of the changes that we record are like this. An Intel or AMD computer has nothing new to get."""
+        later = self.only_others(self.new)
+        csv_file(self.folder, "2027-01-05", later)
+        self.run_describe()
+        body = self.get(f"/image/{IMAGE}", f"have={self.new}")[1]
+        for text in ("It has the newest content that we know.", "We looked only at Linux on normal Intel and AMD computers.",
+                     '<span class="level nothing">Other computers</span>', "Nothing changed for Linux on normal Intel and AMD computers."):
+            self.assertIn(text, body)
+        warning = "Other computers can have newer content, and then the digest changes, too."
+        self.assertIn(warning, body)
+        body = self.get(f"/image/{IMAGE}", f"have={self.old}")[1]
+        self.assertIn("We looked only at Linux on normal Intel and AMD computers.", body)
+        self.assertNotIn(warning, body)
+        for digest, state, missed in ((self.old, "old", 1), (self.new, "newest", 0), (later, "newest", 0)):
+            answer = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={digest}")[1])
+            self.assertEqual((answer["state"], answer["complete"], len(answer["missed_changes"])), (state, True, missed))
+        for start, marks in ((self.old, ["security"]), (self.new, ["nothing"])):
+            answer = json.loads(self.get("/api/v1/compare", f"image=shop&from={start}&to={later}")[1])
+            self.assertEqual((answer["state"], answer["marks"]), ("done", marks))
+        body = self.get("/changes")[1]
+        self.assertIn("2 changes found", body)  # nothing is hidden
+        self.assertIn("Changes only for Windows or other processor types, such as ARM: 1.", body)
+        body = self.get("/api")[1]  # the examples show something
+        for example in (f"/api/v1/check?image=shop:1.0&amp;digest={self.old}", f"/api/v1/compare?image=shop&amp;from={self.old}&amp;to={self.new}"):
+            self.assertIn(example, body)
+        front = self.get("/")[1]
+        self.assertIn("<dt>changes without a new version number</dt><dd>1</dd>", front)
+        self.assertNotIn("Nothing changed", front)
+
+    def test_nothing_but_other_processor_types(self):
+        for path in self.saved():
+            path.unlink()
+        for day, digest in (("2027-01-03", self.new), ("2027-01-04", self.only_others(self.new))):
+            csv_file(self.folder, day, digest)
+        self.run_describe()
+        front = self.get("/")[1]
+        self.assertNotIn("What we found inside", front)
+        self.assertNotIn("Newest changes", front)
+        self.assertIn("1 of 1 versions changed since 3 Jan 2027", front)
+        self.assertIn("1 change found", self.get("/changes")[1])
+
+    def test_the_report_of_a_month(self):
+        def read(month="2027-01"):
+            screen = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+            with contextlib.redirect_stdout(screen):
+                self.assertEqual(report.main([month, "--data", str(self.folder)]), 0)
+            return screen.buffer.getvalue().decode("utf-8")
+        text = read()
+        self.assertIn("We checked 1 such change of 1 version from our list.", text)
+        self.assertIn("**At least 1 of the 1 changes brought known security fixes.**", text)
+        self.assertNotIn("other processor types", text)
+        csv_file(self.folder, "2027-01-05", self.only_others(self.new))
+        self.run_describe()
+        self.assertEqual(read().replace("- We left out changes that brought nothing new for Linux on normal Intel and AMD computers: 1. They "
+                                        "were only for Windows or for other processor types, such as ARM, RISC-V or PowerPC.\n", ""), text)
+        self.assertNotEqual(read(), text)
+        path = next(p for p in self.saved() if p.stem == self.id)
+        for source, opened in (("recorder", True), ("docker-archive", False)):  # from the archive, we read only the published lists
+            describe.write_json(path, {**json.loads(path.read_text(encoding="utf-8")), "source": source})
+            self.assertEqual(("we read the packages from the image itself." in read(), "We did not open an image" in read()), (opened, not opened))
+        csv_file(self.folder, "2027-01-06", self.old)  # one change from the archive and one of our own
+        self.run_describe()
+        self.assertIn("we read the packages from the image itself, but not for changes from Docker's archive.", read())
+        with self.assertRaisesRegex(SystemExit, "no explained changes in 2027-02"):
+            read("2027-02")
 
     def test_the_api(self):
         answer = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={self.old}")[1])
@@ -303,7 +485,9 @@ class Pages(Base):
         """The recorder saw a new content some minutes ago. Without this, we would call the old one the newest."""
         newest = self.server.build(NEW, commit="d" * 40)
         csv_file(self.folder, "2027-01-05", newest)
-        self.assertIn("It is old. We do not know which security fixes it misses.", self.get(f"/image/{IMAGE}", f"have={self.new}")[1])
+        body = self.get(f"/image/{IMAGE}", f"have={self.new}")[1]  # perhaps nothing is new for this computer, so we do not say "old"
+        self.assertIn("There is newer content, but we have not looked inside all of it yet.", body)
+        self.assertNotIn("It is old", body)
         body = self.get(f"/image/{IMAGE}", f"have={self.old}")[1]
         self.assertIn("It is old. Its packages lack fixes for 2 known security problems.", body)
         self.assertIn("There can be more security fixes than we see.", body)
@@ -318,6 +502,78 @@ class Pages(Base):
         self.run_describe()
         found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={self.new}")[1])
         self.assertEqual((found["state"], found["complete"]), ("old", False))
+        self.assertIn("It is old. We do not know which security fixes it misses.", self.get(f"/image/{IMAGE}", f"have={self.new}")[1])
+
+    def test_one_change_in_the_middle_is_not_explained_yet(self):
+        """A security list was down. The changes before and after it are only for other computers, but this one is not."""
+        for path in self.saved():
+            path.unlink()
+        second, last = self.only_others(self.old), self.only_others(self.new)
+        for day, digest in enumerate((self.old, second, self.new, last), 2):
+            csv_file(self.folder, f"2027-01-0{day}", digest)
+        with mock.patch.object(self.sources, "between", side_effect=RuntimeError("one of the public security lists cannot be read now")):
+            self.assertIn("Looked inside 2 changes, 1 failed.", self.run_describe()[1])
+
+        def ask(digest):
+            found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={digest}")[1])
+            return found["state"], found["complete"], len(found["missing_fixes"])
+        compare = f"image=shop&from={self.old}&to={last}"
+        for digest in (self.old, second):
+            self.assertEqual(ask(digest), ("old", False, 0))
+            self.assertIn("There is newer content, but we have not looked inside all of it yet.", self.get(f"/image/{IMAGE}", f"have={digest}")[1])
+        self.assertEqual([ask(digest) for digest in (self.new, last)], [("newest", True, 0)] * 2)
+        self.assertEqual(self.get("/api/v1/compare", compare)[0], "502")  # not "nothing changed". Here, looker.py would compare the two
+        self.run_describe()
+        self.assertEqual([ask(digest) for digest in (self.old, second)], [("old", True, 3)] * 2)
+        self.assertEqual(json.loads(self.get("/api/v1/compare", compare)[1])["marks"], ["security"])
+
+    def test_a_version_that_we_no_longer_check(self):
+        """On 1 January 2027, 31 versions left our list. Their makers can still change them, and we would not know."""
+        path, seen = self.saved()[0], "sha256:" + "7" * 64
+        describe.write_json(path, {**json.loads(path.read_text(encoding="utf-8")), "new_digests": [seen, self.new]})
+        csv_file(self.folder, "2027-01-05", self.old, image="docker.io/library/another:1.0")
+        for digest, state, text in ((self.new, "unknown", "It was the newest content on 4 Jan 2027."), (seen, "unknown", "It was the newest content on 4 Jan 2027."),
+                                    (self.old, "old", "It is old."), ("sha256:" + "8" * 64, "unknown", "")):
+            with self.subTest(digest=digest[:19]):
+                found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={digest}")[1])
+                self.assertEqual((found["state"], found["last_answer"], found["complete"]), (state, "2027-01-04T00:17:05Z", state == "old"))
+                body = self.get(f"/image/{IMAGE}", f"have={digest}")[1]
+                self.assertEqual("Your copy" in body, bool(text))
+                self.assertIn(text, body)
+                self.assertNotIn("It has the newest content", body)
+
+    def test_a_fix_without_a_public_number(self):
+        path = self.saved()[0]
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        describe.write_json(path, {**saved, "fixes": [f for f in saved["fixes"] if not f["id"]]})
+        self.assertIn("It is old. Its packages lack fixes for 1 security problem without a public number.", self.get(f"/image/{IMAGE}", f"have={self.old}")[1])
+        last = self.server.build(NEW, commit="d" * 40)
+        csv_file(self.folder, "2027-01-05", last)
+        self.run_describe()
+        self.assertIn("Together they contain fixes for 1 security problem without a public number.",
+                      self.get("/compare", f"image=shop&from={self.old}&to={last}")[1])
+
+    def test_a_package_that_went_away_and_came_back(self):
+        """No single change shows the fixes between its last old version and its first new one."""
+        first, middle, last = (self.server.build([deb("bash", "1"), *parts]) for parts in (
+            [deb("openssl", "3.5.9-1~deb13u1")], [], [deb("openssl", "3.5.10-1~deb13u1")]))
+        for day, digest in ((5, first), (6, middle), (7, last)):
+            csv_file(self.folder, f"2027-01-0{day}", digest)
+        self.run_describe()
+        for digest, complete in ((first, False), (middle, True)):
+            found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={digest}")[1])
+            self.assertEqual((found["state"], found["complete"]), ("old", complete))
+
+    def test_older_packages_between_two_changes(self):
+        """a -> b -> newer -> b: the last step brought older packages, but they still have the fixes of the first one."""
+        newer = self.server.build([part.replace("3.5.10-1", "3.5.11-1") for part in NEW], commit="d" * 40)
+        for day, digest in ((5, newer), (6, self.new)):
+            csv_file(self.folder, f"2027-01-0{day}", digest)
+        self.run_describe()
+        found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={self.old}")[1])
+        self.assertEqual((found["state"], found["complete"], len(found["missed_changes"])), ("old", False, 3))
+        found = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={newer}")[1])
+        self.assertEqual((found["state"], found["complete"], found["missing_fixes"]), ("old", True, []))
 
     def test_a_move_to_another_release_is_not_complete(self):
         path = self.saved()[0]
@@ -340,15 +596,37 @@ class Pages(Base):
             self.assertIn(f'It was the content of <a href="/image/{IMAGE}?have={seen}">shop:1.0</a>.', body)
         self.assertIn("never seen", self.get("/search", "q=sha256:" + "8" * 64)[1])
 
+    def test_such_a_digest_stays_known_after_the_next_change(self):
+        """Our recorder writes down only its own digest of the old content. Somebody can still have the other one."""
+        path, seen = self.saved()[0], "sha256:" + "7" * 64
+        describe.write_json(path, {**json.loads(path.read_text(encoding="utf-8")), "new_digests": [seen, self.new], "source": "docker-archive"})
+        for day, digest, state in (("2027-01-05", self.only_others(self.new), "newest"), ("2027-01-06", self.old, "old")):
+            csv_file(self.folder, day, digest)
+            self.run_describe()
+            for copy in (seen, self.new):
+                self.assertEqual(json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={copy}")[1])["state"], state)
+
     def test_the_front_page_shows_a_full_month(self):
         """On the first day of a month, the page would be almost empty."""
         december = json.loads(self.saved()[0].read_text(encoding="utf-8"))
         describe.write_json(self.folder / "inside" / "2026-12" / "x-1.json", {**december, "noticed": "2026-12-20T00:00:00Z", "image": "docker.io/library/x:1"})
-        body = self.get("/")[1]
-        self.assertIn("December 2026", body)
-        self.assertNotIn(f"/inside/{self.id}", body)
+        month, newest = self.get("/")[1].split("<h2>Newest changes</h2>")
+        self.assertIn("What we found inside, December 2026", month)
+        self.assertNotIn(f"/inside/{self.id}", month)
+        self.assertIn(f"/inside/{self.id}", newest)  # with its explanation, not only with two digests
         self.app = website.create_app(self.folder, "https://example.dev", now=lambda: datetime(2027, 2, 1, tzinfo=timezone.utc), check_every=-1)
-        self.assertIn(f"/inside/{self.id}", self.get("/")[1])
+        month = self.get("/")[1]
+        self.assertIn("What we found inside, January 2027", month)
+        self.assertIn(f"/inside/{self.id}", month)
+        self.assertNotIn("Newest changes", month)  # nothing is newer than this list
+
+    def test_a_month_in_which_only_other_computers_got_new_content(self):
+        csv_file(self.folder, "2027-02-03", self.only_others(self.new))
+        self.run_describe()
+        self.app = website.create_app(self.folder, "https://example.dev", now=lambda: datetime(2027, 3, 1, tzinfo=timezone.utc), check_every=-1)
+        front = self.get("/")[1]
+        self.assertIn("What we found inside, January 2027", front)
+        self.assertIn("<dt>changes without a new version number</dt><dd>1</dd>", front)
 
     def test_a_damaged_file_does_not_stop_the_website(self):
         for name, text in (("bad", "{"), ("list", "[]"), ("empty", "{}")):
@@ -362,6 +640,10 @@ class Pages(Base):
         body = self.get("/changes")[1]
         self.assertIn("2 changes found", body)
         self.assertIn("Content changed", body)
+        self.assertLess(body.index("5 Jan 2027, 00:17 UTC"), body.index(f"/inside/{self.id}"))  # the newest first
+        month, newest = self.get("/")[1].split("<h2>Newest changes</h2>")
+        self.assertIn("Content changed", newest)
+        self.assertEqual((month.count(f"/inside/{self.id}"), newest.count(f"/inside/{self.id}")), (1, 0))  # not twice on one page
 
 
 class Explained(unittest.TestCase):
@@ -384,6 +666,13 @@ class Explained(unittest.TestCase):
         found = explanations.Explanations([self.change(1, "a", "b", "CVE-A"), older])
         self.assertEqual(explanations.missing_fixes(found.missed_by(IMAGE, "a")), [])
         self.assertEqual(len(explanations.missing_fixes([older, self.change(3, "c", "d", "CVE-A")])), 1)
+
+    def test_the_archive_comes_before_our_own_recordings(self):
+        """The archive was late: it noticed a -> b2 after our second recording, and we had seen b -> b2 (only other computers) already."""
+        late = {**self.change(3, "a", "b2", "CVE-A"), "source": "docker-archive"}
+        found = explanations.Explanations([late, {**self.change(2, "b", "b2"), "level": "nothing"}])
+        self.assertEqual([len(found.missed_by(IMAGE, d)) for d in ("a", "b", "b2")], [1, 0, 0])
+        self.assertEqual([c["id"] for c in found.of(IMAGE)], ["2", "3"])
 
     def test_content_that_came_back(self):
         """a -> b -> a: a copy with "a" is the newest again."""

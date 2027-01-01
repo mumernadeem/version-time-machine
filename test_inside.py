@@ -14,6 +14,7 @@ import time
 import unittest
 import urllib.error
 from email.message import Message
+from unittest import mock
 
 import check
 import explain
@@ -605,17 +606,30 @@ class Security(unittest.TestCase):
         self.assertIsNone(self.sources.between({"name": "photon", "version": "5", "code": ""}, self.DEBIAN, []))
         self.assertIsNone(self.sources.between(None, None, []))
 
-    def test_lists_are_read_once_and_kept_when_the_source_is_down(self):
+    def test_lists_are_read_once_and_an_old_one_is_never_used(self):
+        """On 1 January 2027, Debian's list was down. A copy from before does not know the fixes of today."""
         openssl = self.update("deb", "openssl", "3.5.9-1~deb13u1", "3.5.10-1~deb13u1")
+
+        def asked():
+            return self.asked.count(fixes.DEBIAN)
         self.ids(self.DEBIAN, self.DEBIAN, openssl)
         self.time = (self.folder / "debian.json").stat().st_mtime + 60
-        self.sources = self.new_sources()
-        self.assertEqual(len(self.ids(self.DEBIAN, self.DEBIAN, openssl)), 3)
-        self.assertEqual(self.asked.count(fixes.DEBIAN), 1)
+        for _ in range(2):  # from the file, then from memory
+            self.sources = self.new_sources()
+            self.assertEqual(len(self.ids(self.DEBIAN, self.DEBIAN, openssl)), 3)
+        self.assertEqual(asked(), 1)
         self.time += fixes.KEEP_HOURS * 3600
-        del self.answers[fixes.DEBIAN]
-        self.sources = self.new_sources()
-        self.assertEqual(len(self.ids(self.DEBIAN, self.DEBIAN, openssl)), 3)
+        answer = self.answers.pop(fixes.DEBIAN)
+        for sources, number in ((self.sources, 2), (self.sources, 2), (self.new_sources(), 3)):  # the second time, it does not even ask
+            with self.assertRaisesRegex(RuntimeError, r"one of the public security lists cannot be read now \(debian\)"):
+                sources.between(self.DEBIAN, self.DEBIAN, openssl)
+            self.assertEqual(asked(), number)
+        self.answers[fixes.DEBIAN] = answer
+        self.time += fixes.ASK_AGAIN
+        self.assertEqual((len(self.ids(self.DEBIAN, self.DEBIAN, openssl)), asked()), (3, 4))
+        for self.sources.after, number in ((self.time - 1, 4), (self.time + 1, 5)):  # a change that is newer than the list
+            self.time += 2
+            self.assertEqual((len(self.ids(self.DEBIAN, self.DEBIAN, openssl)), asked()), (3, number))
 
     def test_two_versions_inside(self):
         """Some images have a package twice. Only the safest pair proves something."""
@@ -639,7 +653,7 @@ class Security(unittest.TestCase):
         sources, rpm = fixes.Fixes(self.folder, fetch), self.update("rpm", "openssl-libs", "1-1", "2-1")
         ten = {"name": "redhatlinux", "version": "10", "code": ""}
         self.assertIsNone(sources.between(ten, ten, rpm))
-        with self.assertRaisesRegex(RuntimeError, "one of the public security lists does not answer"):
+        with self.assertRaisesRegex(RuntimeError, "one of the public security lists cannot be read now"):
             sources.between(self.REDHAT, self.REDHAT, rpm)
 
     def test_the_second_address_of_the_list_of_attacks(self):
@@ -657,9 +671,11 @@ class Security(unittest.TestCase):
             self.assertIs(type(caught.exception), kind)
 
     def test_an_incomplete_list_is_refused(self):
-        self.answers[fixes.DEBIAN] = b"{}"
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            self.sources.load(self.DEBIAN)
+        for text, cause in ((b"{}", "incomplete"), (b'{"openssl": {"CVE-2026-9002"', ""), (b'{"openssl": []}', "")):
+            self.answers[fixes.DEBIAN] = text
+            with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "cannot be read now") as caught:
+                self.new_sources().load(self.DEBIAN)
+            self.assertIn(cause, str(caught.exception.__cause__))
 
 
 class Words(unittest.TestCase):
@@ -752,7 +768,28 @@ class Check(unittest.TestCase):
         self.server.tags["1.0"] = self.server.add(index)
         self.assertEqual(self.check(self.new)["state"], "newest")
         self.assertEqual(self.check(self.new, "linux/arm64")["state"], "unknown")
-        self.assertIn("no image for linux/arm64", self.check(self.new, "linux/arm64")["note"])
+        self.assertEqual(self.check(self.new, "linux/arm64")["note"], "this version has no image for linux/arm64")
+        self.assertEqual(self.check(self.new, "linux/s390x")["note"], "your copy has no image for linux/s390x, but the newest content has one")
+
+    def test_several_images_for_one_platform(self):
+        """Windows has one image for each of its releases, and linux/arm means v5 and v7. Perhaps only one of them is new."""
+        def index(system, processor, name, first, second):
+            images = [{"digest": self.server.add({"config": {}, "layers": [], "note": text}),
+                       "platform": {"os": system, "architecture": processor, name: part}} for text, part in (first, second)]
+            return self.server.add({"mediaType": DOCKER_INDEX, "manifests": images})
+        old, new = (index("windows", "amd64", "os.version", ("same", "10.0.26100"), (text, "10.0.20348")) for text in ("old", "new"))
+        self.server.tags["1.0"] = new
+        self.assertEqual(self.check(old, "windows/amd64")["state"], "old")
+        old, new = (index("linux", "arm", "variant", ("same", "v5"), (text, "v7")) for text in ("old", "new"))
+        self.server.tags["1.0"] = new
+        self.assertEqual([self.check(old, "linux/arm" + part)["state"] for part in ("/v5", "/v7", "")], ["newest", "old", "old"])
+        with mock.patch.object(inside, "read_without_list", lambda registry, digest, image, *_: {"digest": digest, "image_digest": image}):
+            self.assertEqual(self.check(old, "linux/arm")["note"], "only some of its images for linux/arm are new")
+        entries = [{"digest": part or "normal", "platform": {"os": "linux", "architecture": "amd64", **({"variant": part} if part else {})}}
+                   for part in ("v3", "")]
+        self.assertEqual([inside.find_platform(entries, "linux/amd64" + part)["digest"] for part in ("", "/v3")], ["normal", "v3"])
+        with self.assertRaisesRegex(inside.NoList, "no image for linux/amd64/v4"):
+            inside.find_platform(entries, "linux/amd64/v4")
 
     def test_we_do_not_say_old_if_we_could_not_look(self):
         def broken(url, method="GET", token=None):
@@ -769,7 +806,18 @@ class Check(unittest.TestCase):
             def fetch(url):
                 raise OSError("no answer")
             result = check.check(IMAGE, self.old, fixes.Fixes(pathlib.Path(folder), fetch), "linux/amd64")
-        self.assertEqual((result["state"], result["note"]), ("old", "one of the public security lists does not answer"))
+        self.assertEqual((result["state"], result["note"], result["complete"]),
+                         ("old", "one of the public security lists cannot be read now (debian)", False))
+
+    def test_the_sum_says_what_we_do_not_know(self):
+        """"0 fixes missing" would be wrong if nobody could look them up."""
+        nothing = [{"id": None, "package": "openssl", "fixed_in": "3.5.10-1", "attacked": False}]
+        for answer, text in ((fixes.NotNow("a list is down"), "1 old under the same version name. We do not know which security fixes are missing.\n"
+                              "For 1 of the 1 old ones, more fixes can be missing than we see."),
+                             ([], "1 old under the same version name. 0 different security fixes missing.\n"),
+                             (nothing, "1 old under the same version name. Security fixes without a public number are missing.\n")):
+            with self.subTest(text=text), mock.patch.object(self.sources, "between", side_effect=[answer]):
+                self.assertIn(text, self.run_main(f"shop:1.0@{self.old}")[1])
 
     def test_we_do_not_see_the_fixes_of_other_programs(self):
         """A new version of the program itself can be a security fix, too."""
@@ -824,7 +872,7 @@ class Check(unittest.TestCase):
             pod("only-a-digest", f"shop@{self.old}", f"shop@{self.old}")]})
         code, screen = self.run_main("\ufeff" + pods)
         self.assertEqual(code, 0)
-        self.assertIn("3 images checked. 2 old under the same version name. 2 different security fixes missing.\n"
+        self.assertIn("3 images checked for linux/amd64. 2 old under the same version name. 2 different security fixes missing.\n"
                       "For 1 of the 2 old ones, more fixes can be missing than we see.\n1 image could not be checked.\n"
                       "Left out, because the pods name only a digest and no version: shop.\n", screen)
         self.assertNotIn("loaded-by-hand", screen)

@@ -24,11 +24,12 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     # Upload only when a remote copy has been set up. If somebody changed the code on GitHub in the
     # meantime, the upload is refused. Then get those changes and put the recording on top. If they
     # do not fit or do not work, go back to the old files, so that the recording always goes on.
-    if git remote get-url origin >/dev/null 2>&1 && ! git push -q origin HEAD; then
+    # The limits are there because a silent GitHub must not hold up the next recording.
+    if git remote get-url origin >/dev/null 2>&1 && ! timeout 60 git push -q origin HEAD; then
         old=$(git rev-parse HEAD)
-        if git pull -q --rebase origin "$(git rev-parse --abbrev-ref HEAD)" &&
+        if timeout 120 git pull -q --rebase origin "$(git rev-parse --abbrev-ref HEAD)" &&
             python3 -c 'import recorder; recorder.read_images(recorder.HERE / "images.txt")'; then
-            git push -q origin HEAD || result=1
+            timeout 60 git push -q origin HEAD || result=1
         else
             git rebase --abort 2>/dev/null
             git reset -q --keep "$old"

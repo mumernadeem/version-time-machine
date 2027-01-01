@@ -5,15 +5,16 @@
     python3 describe.py collect             remember what is inside the versions of today. Some registries delete old
                                             content within hours, and then nobody can look inside any more
     python3 describe.py archive FOLDER --since 2026-12-01
-                                            older changes from Docker's public archive. FOLDER is a copy of
-                                            https://github.com/docker-library/repo-info made with
-                                            git clone --filter=blob:none
+                                            older changes from Docker's public archive. FOLDER is a copy of a
+                                            part of https://github.com/docker-library/repo-info. README.md has
+                                            the command, because the whole archive can fill your disk
 
 Each result is one small file in data/inside. The website shows these files. This
 program only reads from the internet. It downloads an image only if its makers
 publish no package list.
 """
 import argparse
+import itertools
 import json
 import os
 import pathlib
@@ -27,6 +28,7 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 
 import explain
+import explanations
 import fixes
 import history
 import inside
@@ -72,6 +74,11 @@ class Builds:
         write_json(path, packed)
         return build
 
+    def image_digest(self, name):
+        """The digest of only the part for our platform, or None if nobody could read this build."""
+        path = self.path(name)
+        return json.loads(path.read_text(encoding="utf-8")).get("image_digest") if path.exists() else None
+
     def refuse(self, name, reason):
         """Remember that nobody can read this build, so that we do not ask again."""
         write_json(self.path(name), {"refused": reason})
@@ -96,7 +103,8 @@ def describe(change, read_old, read_new, sources, looked_at):
         old, side = read_old(), "new"
         new = read_new()
     except (inside.NoList, layers.CannotRead) as err:
-        return cannot_look(change, err, looked_at)
+        # Some makers upload a new version step by step. Then only its first content has no image for our platform.
+        return cannot_look(change, str(err).replace("this version", f"the {side} content"), looked_at)
     except urllib.error.HTTPError as err:
         if err.code != 404:
             raise
@@ -106,8 +114,8 @@ def describe(change, read_old, read_new, sources, looked_at):
         return cannot_look(change, f"the old content is for {processors[0]} and the new one for {processors[1]}", looked_at)
     result = {**change, "platform": processors[1], "looked_at": looked_at}
     if old["image_digest"] == new["image_digest"]:
-        return {**result, "level": "nothing", "headline": "Nothing changed for normal Intel and AMD computers. "
-                "Only other processor types or the record of the build changed.", "marks": ["nothing"], "reasons": [],
+        return {**result, "level": "nothing", "headline": "Nothing changed for Linux on normal Intel and AMD computers. "
+                "Only Windows, other processor types or the record of the build changed.", "marks": ["nothing"], "reasons": [],
                 "groups": [], "fixes": [], "settings": []}
     difference = inside.compare(old, new)
     found = [] if difference["partial"] else sources.between(old["system"], new["system"], difference["packages"])
@@ -129,6 +137,21 @@ def file_name(change):
     """data/inside/2026-12/postgres-16.16-ce8115080264-8c56a5f8982c.json"""
     name = re.sub(r"[^\w.]+", "-", history.short_name(change["image"]))
     return f"{change['noticed'][:7]}/{name}-{change['old_digest'][7:19]}-{change['new_digest'][7:19]}.json"
+
+
+def place(folder, change, saved):
+    """Where do we save this change? None: we have it already, perhaps under another name.
+
+    The name of a file contains the first digest that we know of a content. An import of the archive from an earlier day
+    knows an earlier one. The time is always the same.
+    """
+    if (change["image"], change["noticed"]) in saved:
+        return None
+    first = path = folder / "inside" / file_name(change)
+    for number in itertools.count(2):
+        if not any((folder / "inside").glob(f"*/{path.name}")):  # the address of its page has no month
+            return path
+        path = first.with_name(f"{first.stem}-{number}.json")  # the same two contents came again
 
 
 def write_json(path, data):
@@ -156,20 +179,24 @@ def enough(number, most, started):
 
 def run(folder, sources, builds, most, now):
     """Look inside the changes that are new. Stop early if a registry asks for a break."""
-    registries, done, failed, started = {}, 0, 0, time.monotonic()
+    registries, done, failed, waiting, started = {}, 0, 0, 0, time.monotonic()
+    saved = explanations.ExplanationStore(folder / "inside").current().saved
     for change in recorded_changes(folder):
-        path = folder / "inside" / file_name(change)
-        if path.exists():
+        path = place(folder, change, saved)
+        if not path:
             continue
-        if enough(done + failed, most, started):
+        if enough(done + failed - waiting, most, started):
             break
         registry = registries.setdefault(change["image"], inside.Registry(change["image"]))
+        sources.after = history.parse_time(change["noticed"]).timestamp()
         try:
             result = describe(change, builds.read(registry, change["old_digest"]),
                               builds.read(registry, change["new_digest"]), sources, now())
         except Exception as err:  # one strange image must not stop the others
             failed += 1
-            print(f"  could not look inside {change['image']}: {type(err).__name__}: {err}", file=sys.stderr)
+            waiting += isinstance(err, fixes.NotNow)  # this run does not ask for that list again. So the others get their turn
+            print(f"  could not look inside {change['image']}: {type(err).__name__}: {err}"
+                  f"{f' ({err.__cause__})' if err.__cause__ else ''}", file=sys.stderr)
             if not builds.give_up(path.stem, err):
                 continue  # no file is written, so the next run tries it again
             result = cannot_look(change, "every try failed", now())
@@ -255,7 +282,7 @@ def archive_builds(folder, images, since):
                 continue
             before = result[image][-1] if result[image] else None
             if before and before["image_digest"] == build["image_digest"]:
-                # Only another processor type changed. Remember the digest, because somebody may have this copy.
+                # Only another platform changed. Remember the digest, because somebody may have this copy.
                 if build["digest"] not in before["digests"]:
                     before["digests"].append(build["digest"])
                 continue
@@ -307,28 +334,38 @@ def read_archived(registry, build):
 
 
 def archive(folder, clone, images, since, sources, builds, delay, now):
-    done = 0
+    done, failed, recorded = 0, 0, history.History(sorted((folder / "daily").glob("*.csv"))).images
+    saved = explanations.ExplanationStore(folder / "inside").current().saved
     for image, found in archive_builds(clone, images, since).items():
-        registry = inside.Registry(image)
+        registry, own = inside.Registry(image), recorded.get(image)
+        ours = {period["digest"] for period in own.periods if period["digest"]} if own else set()
+        ours |= {builds.image_digest(digest) for digest in ours}  # the archive can know the same content under another digest
 
         def read(build, registry=registry):
             return lambda: builds.get(build["image_digest"], lambda: read_archived(registry, build))
         for old, new in zip(found, found[1:]):
             if new["seen"][:10] < since:
                 continue
+            if ours & {old["image_digest"], *old["digests"]} and new["seen"] > own.first_checked:
+                break  # we recorded the old content, so we saw this change and all later ones, too. They must not count twice
             change = {"image": image, "old_digest": old["digest"], "new_digest": new["digest"],
                       "old_digests": old["digests"], "new_digests": new["digests"], "last_seen": None,
                       "noticed": new["seen"], "source": "docker-archive", "commit": new["commit"]}
-            path = folder / "inside" / file_name(change)
-            if path.exists():
+            path = place(folder, change, saved)
+            if not path:
                 continue
-            result = describe(change, read(old), read(new), sources, now())
+            try:
+                result = describe(change, read(old), read(new), sources, now())
+            except Exception as err:  # a short fault of the network must not stop the others
+                failed += 1
+                print(f"  could not look inside {image}: {type(err).__name__}: {err}", file=sys.stderr)
+                continue
             write_json(path, result)
             done += 1
             print(f"{new['seen'][:10]} {history.short_name(image)}: {result['headline']}")
             time.sleep(delay)
-    print(f"Looked inside {explain.many(done, 'archived change')}.")
-    return 0
+    print(f"Looked inside {explain.many(done, 'archived change')}, {failed} failed.{' Start it again to try those again.' if failed else ''}")
+    return 1 if failed else 0
 
 
 def main(argv=None):
@@ -341,6 +378,8 @@ def main(argv=None):
     parser.add_argument("--most", type=int, default=40, help="read at most so many changes or versions in one run")
     parser.add_argument("--delay", type=float, default=0.5, help="seconds between two changes")
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # some terminals do not know every character
     # The images on our own list may be large. A stranger's question may not (see looker.py).
     layers.MAX_IMAGE, layers.MAX_TEXT, layers.MAX_SECONDS, inside.MAX_FILE = 2 ** 31, layers.MAX_UNPACKED, 180, 100 * 1024 * 1024
     sources, builds = fixes.Fixes(args.data / "cache" / "fixes"), Builds(args.data / "cache" / "builds")

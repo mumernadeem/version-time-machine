@@ -54,7 +54,8 @@ copy. We look up fixes only for the packages of the system. So we cannot see it 
 program itself has another version, or if the system inside is another release. Images
 that could not be checked are no error. `--json` is for other programs, and `--deep`
 also looks inside images whose makers publish no package list. That needs a download.
-On servers with another processor type, add for example `--platform linux/arm64`.
+It looks at Linux on normal Intel and AMD computers. For others, add for example
+`--platform linux/arm64`.
 
 ## For Renovate
 
@@ -346,13 +347,18 @@ Source: GitHub Actions**.
 For a message when it fails, save the address of a second check at healthchecks.io
 in `alert_url_hourly.txt`.
 
-To explain older changes of official images, copy Docker's public archive once. It
-knows them since 2016, but package lists exist only for newer ones:
+To explain older changes of official images, copy a part of Docker's public
+archive. The whole archive has 24 GB and can fill your disk. This copy needs only
+about 100 MB for one year:
 
 ```sh
-git clone --filter=blob:none https://github.com/docker-library/repo-info ~/repo-info
+git clone --no-checkout --filter=blob:none --shallow-since=2025-12-20 https://github.com/docker-library/repo-info ~/repo-info
 python3 describe.py archive ~/repo-info --since 2026-01-01
 ```
+
+The first day of the copy must be some days before `--since`. For each version, the
+import stops where your own recordings begin, and it leaves out what is saved already.
+So no change counts twice. If something failed, start the second command again.
 
 `python3 report.py 2026-12` writes the report of a month from the saved files.
 
@@ -364,6 +370,11 @@ If there is no list, `layers.py` reads the package database from the image. Then
 `fixes.py` asks the lists of Debian, Ubuntu, Alpine and Red Hat which security
 problems the new packages fixed. `looker.py` does the same when somebody asks for
 two digests on the page `/compare`.
+
+We compare the content for Linux on normal Intel and AMD computers. The makers build
+the content for Windows and for other processor types at other times, and each time
+the digest changes. If only that changed, we say so, and the start page and the
+reports do not count it.
 
 We say what changed. We never say that an update is safe.
 

@@ -50,11 +50,12 @@ def numbers(changes):
             "archive": sum(c["source"] == "docker-archive" for c in changes)}
 
 
-def write(month, changes, notes=""):
+def write(month, changes, notes="", left_out=0):
     n = numbers(changes)
     name = f"{date.fromisoformat(month + '-01'):%B %Y}"
     fixed = [v for v in n["versions"].values() if v["problems"]]
     most = max(len(v["problems"]) for v in n["versions"].values())
+    not_opened = ", but not for changes from Docker's archive" if n["archive"] else ""
     biggest = " and ".join(f"`{short_name(image)}`" for image, v in sorted(n["versions"].items()) if len(v["problems"]) == most)
     lines = [
         f"# {name}: what was inside the silent updates?", "",
@@ -95,7 +96,11 @@ def write(month, changes, notes=""):
         what = ", ".join(WHAT[mark] for mark in WHAT if mark in version["marks"])
         lines.append(f"| `{short_name(image)}` | {version['changes']} | {len(version['problems']) or '-'} | {what} |")
     lines += ["", "## How we counted", "",
-              "- We compared the package lists (SBOM) that are published with each image, for `linux/amd64`. We did not open an image.",
+              "- We compared the package lists (SBOM) that are published with each image, for `linux/amd64`. " + (
+                  "We did not open an image." if n["archive"] == len(changes) else
+                  f"If an image has no list, we read the packages from the image itself{not_opened}."),
+              *([f"- We left out changes that brought nothing new for Linux on normal Intel and AMD computers: {left_out}. They were only "
+                 "for Windows or for other processor types, such as ARM, RISC-V or PowerPC."] if left_out else []),
               "- The lists of security problems count whole source packages. Some problems are in a part that an image does not "
               "contain.", "- Many of these changes have the same cause, a new image below them. They are not independent events.",
               "- A security problem counts only if Debian, Ubuntu, Alpine or Red Hat says that the new package version fixed it, "
@@ -136,10 +141,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     notes = HERE / "reports" / f"{args.month}-notes.md"  # your own words, if there are any
     found = explanations.ExplanationStore(args.data / "inside").current()
-    changes = [c for c in reversed(found.all) if c["noticed"].startswith(args.month)]
+    everything = [c for c in reversed(found.all) if c["noticed"].startswith(args.month)]
+    changes = [c for c in everything if not explanations.only_others(c)]
     if not changes:
         sys.exit(f"There are no explained changes in {args.month}.")
-    sys.stdout.buffer.write(write(args.month, changes, notes.read_text(encoding="utf-8") if notes.exists() else "").encode("utf-8"))
+    text = write(args.month, changes, notes.read_text(encoding="utf-8") if notes.exists() else "", len(everything) - len(changes))
+    sys.stdout.buffer.write(text.encode("utf-8"))
     return 0
 
 
