@@ -1,0 +1,133 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Wait 3 days before new versions of images outside Docker Hub. The dates come from Version time machine.",
+  "customDatasources": {
+    "firstseen": {
+      "defaultRegistryUrlTemplate": "https://mumernadeem.github.io/version-time-machine/{{packageName}}.json",
+      "format": "json"
+    }
+  },
+  "packageRules": [
+    {
+      "description": "Only images that we watch, and only full versions such as 1.2.3. All other names stay as they are.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/siderolabs/kubelet",
+        "ghcr.io/pocket-id/pocket-id",
+        "ghcr.io/astral-sh/uv",
+        "ghcr.io/renovatebot/renovate",
+        "ghcr.io/home-operations/lidarr",
+        "ghcr.io/actions/actions-runner",
+        "ghcr.io/gethomepage/homepage",
+        "ghcr.io/unpoller/unpoller",
+        "ghcr.io/zizmorcore/zizmor",
+        "ghcr.io/hargata/lubelogger",
+        "ghcr.io/advplyr/audiobookshelf",
+        "ghcr.io/atuinsh/atuin",
+        "ghcr.io/dragonflydb/dragonfly",
+        "ghcr.io/autobrr/qui",
+        "ghcr.io/esphome/esphome",
+        "ghcr.io/home-operations/sabnzbd",
+        "ghcr.io/devcontainers/features/node",
+        "ghcr.io/hassio-addons/base",
+        "ghcr.io/home-operations/sonarr",
+        "ghcr.io/homeassistant-ai/ha-mcp",
+        "ghcr.io/jdx/mise",
+        "ghcr.io/kiwix/kiwix-serve",
+        "ghcr.io/paperless-ngx/paperless-ngx",
+        "ghcr.io/plastic-labs/honcho",
+        "ghcr.io/prometheus-community/charts/kube-prometheus-stack",
+        "ghcr.io/prometheus-community/charts/prometheus-operator-crds",
+        "ghcr.io/requarks/wiki",
+        "ghcr.io/toeverything/affine",
+        "ghcr.io/berriai/litellm",
+        "ghcr.io/dragonflydb/operator",
+        "ghcr.io/germondai/trawl",
+        "ghcr.io/getarcaneapp/manager",
+        "ghcr.io/gohugoio/hugo",
+        "ghcr.io/google/cadvisor",
+        "ghcr.io/haveagitgat/tdarr",
+        "ghcr.io/home-operations/radarr",
+        "ghcr.io/immich-app/immich-server",
+        "ghcr.io/linuxserver/calibre-web",
+        "ghcr.io/qdm12/gluetun",
+        "ghcr.io/recyclarr/recyclarr",
+        "ghcr.io/rommapp/romm",
+        "ghcr.io/silo-server/silo-server",
+        "ghcr.io/tale/headplane",
+        "ghcr.io/1password/connect",
+        "ghcr.io/alexxit/go2rtc",
+        "ghcr.io/autobrr/autobrr",
+        "ghcr.io/blakeblackshear/frigate",
+        "ghcr.io/bookorbit/bookorbit",
+        "ghcr.io/coredns/charts/coredns",
+        "ghcr.io/crocodilestick/calibre-web-automated",
+        "ghcr.io/fluxerapp/fluxer",
+        "ghcr.io/grafana-community/helm-charts/grafana",
+        "ghcr.io/grafana-community/helm-charts/loki",
+        "ghcr.io/grimmory-tools/grimmory",
+        "ghcr.io/hacdias/webdav",
+        "ghcr.io/hadolint/hadolint",
+        "ghcr.io/home-assistant/home-assistant",
+        "ghcr.io/home-operations/esphome",
+        "ghcr.io/lemker/unifi-os-server",
+        "ghcr.io/linuxserver/bazarr",
+        "ghcr.io/linuxserver/lidarr",
+        "ghcr.io/linuxserver/sabnzbd",
+        "ghcr.io/manyfold3d/manyfold",
+        "ghcr.io/music-assistant/server",
+        "ghcr.io/n8n-io/n8n",
+        "ghcr.io/open-webui/open-terminal",
+        "ghcr.io/opentofu/opentofu",
+        "ghcr.io/osbuild/bootc-image-builder",
+        "ghcr.io/pterodactyl/panel",
+        "ghcr.io/rook/rook-ceph",
+        "ghcr.io/starosdev/scrutiny",
+        "ghcr.io/super-productivity/supersync",
+        "ghcr.io/syncthing/syncthing",
+        "ghcr.io/tailscale/tailscale",
+        "ghcr.io/yetone/magpie",
+        "ghcr.io/open-webui/open-webui",
+        "ghcr.io/dani-garcia/vaultwarden",
+        "ghcr.io/mealie-recipes/mealie",
+        "ghcr.io/goauthentik/server",
+        "ghcr.io/fluxcd/source-controller",
+        "ghcr.io/external-secrets/external-secrets",
+        "ghcr.io/kyverno/kyverno",
+        "registry.k8s.io/ingress-nginx/controller",
+        "registry.k8s.io/kube-state-metrics/kube-state-metrics",
+        "registry.k8s.io/git-sync/git-sync",
+        "registry.k8s.io/external-dns/external-dns"
+      ],
+      "matchCurrentValue": "/^v?\\d+(\\.\\d+){2,}$/",
+      "overrideDatasource": "custom.firstseen",
+      "versioning": "docker",
+      "minimumReleaseAge": "3 days",
+      "minimumReleaseAgeBehaviour": "timestamp-required",
+      "internalChecksFilter": "strict"
+    },
+    {
+      "description": "New content of the same version: add a link that explains what changed.",
+      "matchDatasources": [
+        "custom.firstseen"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "changelogUrl": "https://version-time-machine.duckdns.org/compare?image={{encodeURIComponent packageName}}&from={{currentDigest}}&to={{newDigest}}"
+    },
+    {
+      "description": "The first digest of a version. There is no old content to compare with.",
+      "matchDatasources": [
+        "custom.firstseen"
+      ],
+      "matchUpdateTypes": [
+        "pinDigest"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    }
+  ]
+}

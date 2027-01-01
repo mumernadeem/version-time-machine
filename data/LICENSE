@@ -1,0 +1,12 @@
+The files in data/inside are a selection from these sources, which we combined and explained:
+
+- Ubuntu OVAL data, (c) Canonical Ltd., CC BY-SA 4.0: https://security-metadata.canonical.com/oval/
+- Alpine secdb, CC BY-SA 4.0: https://secdb.alpinelinux.org/
+- Red Hat Security Data, CC BY 4.0: https://access.redhat.com/security/data
+- Debian Security Tracker: https://security-tracker.debian.org/tracker/
+- CISA Known Exploited Vulnerabilities Catalog, CC0 1.0: https://www.cisa.gov/known-exploited-vulnerabilities-catalog
+- docker-library/repo-info, Apache 2.0: https://github.com/docker-library/repo-info
+
+Because of the first two, the files in data/inside and the reports that are made from them (reports/*-inside.md) are under
+CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/
+All other files in this repository are under the MIT licence, see LICENSE.
