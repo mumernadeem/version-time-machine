@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: door
+resources:
+  - door.yaml
+configMapGenerator:
+  # The name gets a new ending when the file changes, so Caddy starts again with the new file.
+  - name: caddyfile
+    files:
+      - Caddyfile

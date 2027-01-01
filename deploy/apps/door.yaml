@@ -1,0 +1,24 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: door
+  namespace: argocd
+  # If this file goes away, for example after "git revert", Argo CD also takes the door away from the server.
+  finalizers: [resources-finalizer.argocd.argoproj.io]
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mumernadeem/version-time-machine
+    targetRevision: release
+    path: deploy/door
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: door
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions:
+      - ServerSideApply=true
+    retry:
+      limit: -1
+      refresh: true
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}
