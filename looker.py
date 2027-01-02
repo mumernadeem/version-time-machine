@@ -174,7 +174,8 @@ def main():
     parser = argparse.ArgumentParser(description="Look inside two contents of an image when somebody asks.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8322)
-    parser.add_argument("--cache", type=pathlib.Path, default=HERE / "data" / "cache")
+    # Apart from the files of describe.py: hourly.sh puts those on GitHub, and nobody else may add something to them.
+    parser.add_argument("--cache", type=pathlib.Path, default=HERE / "data" / "cache" / "looker")
     args = parser.parse_args()
     looker = Looker(args.cache / "compare", fixes.Fixes(args.cache / "fixes"), describe.Builds(args.cache / "builds"),
                     describe.right_time())

@@ -12,7 +12,17 @@ if ! flock -w 1500 9; then
     exit 1
 fi
 # If the server stopped in the middle of an upload, Git is still waiting there. First go back to the last good state.
+# Git may also have left a lock behind. It would stop every later upload, and nobody needs one for 10 minutes.
+find .git -name '*.lock' -mmin +10 -delete 2>/dev/null
 git rebase --abort 2>/dev/null
+
+# What we read inside the versions is also on GitHub, in the branch "contents". So a new server first gets back what an
+# earlier one read. The makers may have deleted it since then, and nobody can read it again.
+timeout 60 git fetch -q origin +contents:contents 2>/dev/null
+mkdir -p data/cache/builds
+git ls-tree --name-only contents data/cache/builds/ 2>/dev/null | while read -r file; do
+    [ -s "$file" ] || { git cat-file blob "contents:$file" > data/cache/back.part && mv data/cache/back.part "$file"; }
+done
 
 # The recorder starts 30 minutes after this script. The limits make sure that this script has ended by then. If it had to
 # wait for the lock itself, the recorder waits for it. Stopping is safe, because every file is written in one step.
@@ -40,7 +50,24 @@ if ! timeout 60 git push -q origin HEAD; then
         result=1
     fi
 fi
-exec 9>&-  # the recorder may start now
+exec 9>&-  # the recorder may start now. The rest does not disturb it
+
+# Keep what we read inside the versions, too. It gets a branch of its own, because the website does not need it, and an index
+# of its own, so that it never mixes with the other files. The folder "layers" stays here: we can do without it.
+(
+    export GIT_INDEX_FILE=data/cache/index
+    rm -f data/cache/index data/cache/index.lock
+    set -- data/cache/builds/*.json
+    [ -e "$1" ] || exit 0  # we have not read anything yet
+    last=$(git rev-parse -q --verify contents) && { git read-tree "$last" || exit 1; }  # so no file ever leaves the branch
+    git add -f --ignore-removal ':(glob)data/cache/builds/*.json' && tree=$(git write-tree) || exit 1
+    if [ "$tree" != "$(git rev-parse -q --verify "$last^{tree}")" ]; then
+        new=$(git commit-tree "$tree" ${last:+-p "$last"} -m "Contents $(date -u +%Y-%m-%dT%H:%MZ)") || exit 1
+        git branch -f contents "$new" || exit 1
+    fi
+    # A short fault of the network is no reason for an alarm.
+    timeout 150 git push -q origin contents || { sleep 5; timeout 150 git push -q origin contents; }
+) || { echo "What we read inside the versions is saved here, but not on GitHub."; result=1; }
 
 if [ -s alert_url_hourly.txt ]; then
     url=$(head -n 1 alert_url_hourly.txt | tr -d '[:space:]')

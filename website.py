@@ -31,6 +31,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 import explain
 import first_seen
 import inside
+import recorder
 from explanations import ExplanationStore, missing_fixes, only_others
 from history import Store, full_name, parse_time, short_name, split_query
 
@@ -247,7 +248,9 @@ def page(title, body, site, code="200 OK", search=True, wait=False):
 {late}{body}
 </main>
 <footer><p>{status} <a href="{source}/tree/main/reports">Read the reports</a></p>
-<p>Free and open source. Not connected with Docker, GitHub, Quay or the Kubernetes project.</p></footer>
+<p>Free and open source. Not connected with Docker, GitHub, Quay or the Kubernetes project. Docker and Docker Hub are
+trademarks or registered trademarks of Docker, Inc. in the United States and/or other countries. All other names belong to their
+owners.</p></footer>
 </body>
 </html>
 """, title=title, name="" if title == NAME else f" - {NAME}", style=STYLE_URL, source=SOURCE, search=search_form() if search else Safe(""),
@@ -610,7 +613,7 @@ because <a href="{source}/commits/main/data/seen/{name}.json">every change is pu
         """How to use this project in Renovate."""
         line = json.dumps({"extends": ["config:recommended", f"github>{SOURCE.partition('github.com/')[2]}//renovate/first-seen"]}, indent=2)
         link = json.dumps({"packageRules": [{"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"], "changelogUrl":
-                          first_seen.COMPARE.replace(first_seen.SITE, self.url)}]}, indent=2)
+                          first_seen.COMPARE.replace(recorder.SITE, self.url)}]}, indent=2)
         # We do not say that such an image left the rule. If nobody runs first_seen.py, the rule stays as it is.
         first_day = (self.today - timedelta(days=first_seen.LEAVE_DAYS)).isoformat()
         watched = join(fill('<li><a href="/seen/{name}">{name}</a>{late}</li>', name=name, late="" if last > first_day else

@@ -29,7 +29,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 HERE = pathlib.Path(__file__).resolve().parent
-USER_AGENT = "version-time-machine/0.1"
+SITE = "https://version-time-machine.com"  # our website. Other files have it, too, see "Make it public" in README.md
+USER_AGENT = f"version-time-machine/0.1 (+{SITE})"  # every registry can see who asks
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",

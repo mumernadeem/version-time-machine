@@ -176,6 +176,11 @@ def waits_too_long(change, now):
     return history.parse_time(now) - history.parse_time(change["noticed"]) > timedelta(days=2)
 
 
+def used_up(err):
+    """Are the free requests of a registry used up? They come back by themselves, so this is no reason for an alarm."""
+    return isinstance(err, inside.NoneLeft) or getattr(err, "code", None) == 429
+
+
 def enough(number, most, started):
     if number < most and time.monotonic() - started < MOST_SECONDS:
         return False
@@ -185,7 +190,7 @@ def enough(number, most, started):
 
 def run(folder, sources, builds, most, now):
     """Look inside the changes that are new. Stop early if a registry asks for a break."""
-    registries, done, failed, waiting, late, started = {}, 0, 0, 0, 0, time.monotonic()
+    registries, done, failed, serious, waiting, late, started = {}, 0, 0, 0, 0, 0, time.monotonic()
     saved = explanations.ExplanationStore(folder / "inside").current().saved
     for change in recorded_changes(folder):
         path = place(folder, change, saved)
@@ -201,6 +206,7 @@ def run(folder, sources, builds, most, now):
                               builds.read(registry, change["new_digest"]), sources, now())
         except Exception as err:  # one strange image must not stop the others
             failed += 1
+            serious += not used_up(err)
             waiting += isinstance(err, fixes.NotNow)  # this run does not ask for that list again. So the others get their turn
             print(f"  could not look inside {change['image']}: {type(err).__name__}: {err}"
                   f"{f' ({err.__cause__})' if err.__cause__ else ''}", file=sys.stderr)
@@ -215,7 +221,7 @@ def run(folder, sources, builds, most, now):
     print(f"Looked inside {explain.many(done, 'change')}, {failed} failed.")
     if late:  # perhaps the address of a public list is another one now. That does not go away by itself
         print(f"{explain.many(late, 'change waits', 'changes wait')} for more than 2 days.", file=sys.stderr)
-    return 1 if late or (failed >= 5 and not done) else 0  # one strange image is no reason for an alarm
+    return 1 if late or (serious >= 5 and not done) else 0  # one strange image is no reason for an alarm
 
 
 def collect(folder, builds, most):
@@ -223,7 +229,7 @@ def collect(folder, builds, most):
     images = [image for image in history.History(sorted((folder / "daily").glob("*.csv"))).images.values()
               if image.watched and image.status == "found" and not builds.path(image.digest).exists()]
     random.shuffle(images)  # if some need all the time of one run, the others get their turn in the next one
-    done, failed, started = 0, 0, time.monotonic()
+    done, failed, serious, started = 0, 0, 0, time.monotonic()
     for image in images:
         if enough(done + failed, most, started):
             break
@@ -234,11 +240,12 @@ def collect(folder, builds, most):
             done += 1  # remembered, too
         except Exception as err:  # one strange image must not stop the others
             failed += 1
+            serious += not used_up(err)
             print(f"  could not read {image.short}: {type(err).__name__}: {err}", file=sys.stderr)
             if builds.give_up(image.digest, err):
                 builds.refuse(image.digest, "every try failed")
     print(f"Remembered {explain.many(done, 'version')}, {failed} failed.")
-    return 1 if failed >= 5 and not done else 0
+    return 1 if serious >= 5 and not done else 0
 
 
 def right_time():

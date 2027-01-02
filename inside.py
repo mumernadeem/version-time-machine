@@ -76,6 +76,10 @@ def read_question(image, old, new):
     return name
 
 
+class NoneLeft(RuntimeError):
+    """The free requests of a registry are used up. They come back by themselves after some hours."""
+
+
 class Registry:
     """Reads small files from one repository, without a login."""
 
@@ -126,8 +130,6 @@ class Registry:
         """Read a JSON file by its fingerprint and refuse it if the content does not match."""
         if not DIGEST.fullmatch(digest):
             raise ValueError(f"not a digest: {digest!r}")
-        if kind == "manifests" and self.pulls_left is not None and self.pulls_left < KEEP_PULLS:
-            raise RuntimeError("too few free requests left at this registry, try again later")
         if self.mirror:
             try:
                 return self.mirror.read(kind, digest)
@@ -135,6 +137,17 @@ class Registry:
                 pass  # Amazon does not have it, so ask Docker
         if self.host == "public.ecr.aws":
             time.sleep(PAUSE)
+        if kind == "manifests":
+            if self.pulls_left is None and self.host == "registry-1.docker.io":
+                self.pulls_left = float("inf")  # some images have no limit. Then the answer says nothing about it
+                try:
+                    self.get(kind, digest, "HEAD")  # this is free, and the answer says how many free requests are left
+                except urllib.error.HTTPError as err:
+                    if err.code == 429 or err.code >= 500:
+                        raise
+                    # Docker refused only this question. The real one comes now, and its answer counts.
+            if self.pulls_left is not None and self.pulls_left < KEEP_PULLS:
+                raise NoneLeft("too few free requests are left at this registry")
         body, _ = self.get(kind, digest)
         if len(body) > MAX_FILE or body.count(b"[") + body.count(b"{") > MOST_BRACKETS:
             raise layers.CannotRead("one of its files is too large to read")

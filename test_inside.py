@@ -73,7 +73,7 @@ class FakeRegistry:
     """Answers like a registry, but from memory."""
 
     def __init__(self):
-        self.files, self.tags, self.asked = {}, {}, []
+        self.files, self.tags, self.asked, self.left, self.refused = {}, {}, [], 90, 0
 
     def add(self, data):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -111,7 +111,13 @@ class FakeRegistry:
     def __call__(self, url, method="GET", token=None):
         self.asked.append((method, url.rpartition("/")[2]))
         name, headers = url.rpartition("/")[2], Message()
-        headers["ratelimit-remaining"] = "90;w=21600"
+        if method == "HEAD" and self.refused:
+            raise urllib.error.HTTPError(url, self.refused, "No", headers, io.BytesIO())
+        if url.startswith("https://registry-1.docker.io/"):
+            if "/manifests/" in url and method == "GET":
+                self.left -= 1
+            if "/grafana/" not in url:  # Docker sets no limit for some makers, and then this line is missing
+                headers["ratelimit-remaining"] = f"{self.left};w=3600"
         if name in self.tags:
             headers["Docker-Content-Digest"] = self.tags[name]
             name = self.tags[name]
@@ -272,10 +278,25 @@ class Compare(unittest.TestCase):
             inside.read_build(self.registry, self.server.build(OLD), "linux/s390x")
 
     def test_it_stops_before_the_free_requests_are_used_up(self):
+        """Each image used to ask Docker Hub once more, also when nothing was left."""
         digest = self.server.build(OLD)
-        self.registry.pulls_left = inside.KEEP_PULLS - 1
-        with self.assertRaisesRegex(RuntimeError, "too few free requests"):
-            inside.read_build(self.registry, digest)
+        inside.read_build(inside.Registry("docker.io/maker/shop:1.0", self.server), digest)
+        self.assertEqual((self.server.left, [method for method, _ in self.server.asked[:2]]), (87, ["HEAD", "GET"]))
+        self.server.left, self.server.asked = inside.KEEP_PULLS - 1, []
+        with self.assertRaisesRegex(RuntimeError, "too few free requests are left"):
+            inside.read_build(inside.Registry("docker.io/maker/shop:1.0", self.server), digest)
+        self.assertEqual(self.server.asked, [("HEAD", digest)])  # this question is free
+        self.server.asked = []
+        inside.read_build(inside.Registry("docker.io/grafana/shop:1.0", self.server), digest)
+        self.assertEqual([method for method, _ in self.server.asked].count("HEAD"), 1)
+
+    def test_docker_refuses_only_the_free_question(self):
+        digest = self.server.build(OLD)
+        for self.server.refused, works in ((404, True), (403, True), (405, True), (429, False), (503, False)):
+            with self.subTest(code=self.server.refused), mock.patch.object(inside.recorder.time, "sleep"), \
+                    contextlib.nullcontext() if works else self.assertRaises(urllib.error.HTTPError):
+                inside.read_build(inside.Registry("docker.io/maker/shop:1.0", self.server), digest)
+        inside.read_build(self.registry, digest)  # Amazon still answers for the official images
 
     def test_the_newer_format_of_the_build_record(self):
         record = {"predicate": {"buildDefinition": {"externalParameters": {

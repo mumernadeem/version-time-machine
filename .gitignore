@@ -5,3 +5,4 @@ __pycache__/
 alert_url.txt
 alert_url_hourly.txt
 data/cache/
+*.part

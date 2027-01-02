@@ -7,6 +7,7 @@ import time
 import unittest
 import urllib.error
 from datetime import datetime, timezone
+from unittest import mock
 from urllib.parse import urlencode
 from wsgiref.simple_server import make_server
 
@@ -123,6 +124,15 @@ class Ask(LookerBase):
         self.assertEqual(health(), "200")
         self.looker.started = time.monotonic() - looker.TOO_LONG - 1
         self.assertEqual(health(), "503")
+
+    def test_strangers_cannot_add_something_to_github(self):
+        """hourly.sh puts everything from data/cache/builds there."""
+        with mock.patch.object(looker.sys, "argv", ["looker.py"]), mock.patch.object(looker, "make_server"), \
+                mock.patch.object(looker, "Looker") as made, mock.patch.object(looker.threading, "Thread"), \
+                mock.patch.object(looker.signal, "signal"), mock.patch.object(describe, "right_time"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            looker.main()
+        self.assertEqual(made.call_args.args[2].folder, looker.HERE / "data" / "cache" / "looker" / "builds")
 
     def test_strangers_cannot_fill_the_disk(self):
         self.addCleanup(setattr, looker, "MOST_KEPT", looker.MOST_KEPT)

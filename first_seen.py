@@ -50,8 +50,7 @@ MOST_QUESTIONS = 500  # for one image in one run, so that it always ends in time
 MOST_SECONDS = 420    # after this time, one run starts with no other image
 FOLLOW_DAYS = 45      # a new version of an older line is followed every hour for so long
 LEAVE_DAYS = 2        # if we cannot look at an image for so long, it leaves the rule for Renovate
-SITE = "https://version-time-machine.com"  # our website. Other files have it, too, see "Make it public" in README.md
-COMPARE = SITE + "/compare?image={{encodeURIComponent packageName}}&from={{currentDigest}}&to={{newDigest}}"
+COMPARE = recorder.SITE + "/compare?image={{encodeURIComponent packageName}}&from={{currentDigest}}&to={{newDigest}}"
 PAGES = "https://mumernadeem.github.io/version-time-machine"  # plain files, so they do not depend on our server
 
 

@@ -283,7 +283,7 @@ The domain is from Spaceship. There, `@` and `www` each have an A record with th
 public address. Renew the domain every year and keep its e-mail address confirmed,
 because links to the website stay in other people's pull requests.
 
-To use another name, change it in `first_seen.py`, `deploy/door/Caddyfile`,
+To use another name, change it in `recorder.py`, `deploy/door/Caddyfile`,
 `deploy/public/Caddyfile`, `deploy/website/website.yaml` and in this file. A test
 fails if you forget one of them. The name must point to the door before you push.
 Caddy then gets the certificate by itself.
@@ -375,11 +375,12 @@ To see the website on your own computer, run
 | --- | --- | --- |
 | `first_seen.py` | looks for new versions and replaced content of the images in `repositories.txt` | `data/seen`, and for Renovate `data/renovate` and `renovate` |
 | `describe.py run` | looks inside each new change and explains it | `data/inside` |
-| `describe.py collect` | remembers what is inside the versions of today | `data/cache` |
+| `describe.py collect` | remembers what is inside the versions of today | `data/cache/builds` |
 
 The last one matters because some registries delete replaced content within hours.
-Then nobody can look inside any more. `data/cache` is not in Git, so keep a copy of
-it on another computer.
+Then nobody can look inside any more. So `hourly.sh` also keeps `data/cache/builds` on
+GitHub, in the branch `contents`. A new server gets these files back from there by
+itself. Everything else in `data/cache` can be read again.
 
 Add it on the server with `crontab -e`. It does not run at the same minute as the
 recorder:
@@ -467,6 +468,8 @@ content.
 - `data/seen/`: when each version first appeared, one file for each image. A time
   changes only if a version disappears and comes back. Git shows every change.
 - `data/inside/`: what was inside each change, one small file for each.
+- `data/cache/builds/`: everything inside each content that we read: packages, settings
+  and the build record. These files are only in the branch `contents`.
 - `data/history.db`: a SQLite database for quick searches. Git ignores it.
 
 Each check has one of three results:
@@ -512,5 +515,13 @@ to move.
 
 Docker says that version checks do not count towards its pull limit, but it
 limits very fast use: https://docs.docker.com/docker-hub/usage/pulls/. The
-program waits between checks and slows down when a source asks for it. Read the
-terms of each source before you add thousands of images.
+program waits between checks and slows down when a source asks for it. Before it
+looks inside an image at Docker Hub, it asks how many free requests are left, and it
+stops before they are used up. Read the terms of each source before you add thousands
+of images.
+
+## Names
+
+This project is not connected with Docker, GitHub, Quay or the Kubernetes project.
+Docker and Docker Hub are trademarks or registered trademarks of Docker, Inc. in the
+United States and/or other countries. All other names belong to their owners.

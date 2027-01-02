@@ -87,16 +87,32 @@ class Describe(Base):
         self.assertEqual(self.run_describe()[0], 0)
         self.assertEqual(len(self.saved()), 1)
 
-    def record_many(self, number):
+    def record_many(self, number, image="docker.io/library/shop"):
         for day, digest in (("2027-01-03", self.old), ("2027-01-04", self.new)):
             (self.folder / "daily").mkdir(exist_ok=True)
-            lines = [f"{day}T00:17:05Z,docker.io/library/shop:1.{n},found,{digest}," for n in range(number)]
+            lines = [f"{day}T00:17:05Z,{image}:1.{n},found,{digest}," for n in range(number)]
             (self.folder / "daily" / f"{day}T001700Z.csv").write_text("\n".join(["checked_at,image,status,digest,error", *lines, ""]), encoding="utf-8")
 
     def test_an_alarm_if_nothing_works(self):
         self.record_many(5)
         self.server.files = {self.old: b"broken"}
         self.assertEqual(self.run_describe()[0], 1)
+
+    def test_no_alarm_if_the_free_requests_are_used_up(self):
+        """They come back by themselves after some hours. Until then, we save nothing that is not true."""
+        self.record_many(6, "docker.io/maker/shop")
+        self.server.left = 3
+        code, screen, errors = self.run_describe()
+        self.assertEqual((code, self.saved()), (0, []))
+        self.assertIn("too few free requests are left at this registry", errors)
+        builds = describe.Builds(self.folder / "cache")
+        for answer, expected in ((None, 0), (urllib.error.HTTPError("x", 429, "", {}, None), 0), (ValueError("strange"), 1)):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(inside, "read_build", side_effect=answer) if answer else contextlib.nullcontext():
+                self.assertEqual(describe.collect(self.folder, builds, 10), expected)
+        self.server.left = 90
+        self.run_describe()
+        self.assertEqual(len(self.saved()), 6)
 
     def test_a_list_that_is_down_does_not_stop_the_others(self):
         """Debian's list is down, and the changes that wait for it come first. Those of other systems must still get their turn."""

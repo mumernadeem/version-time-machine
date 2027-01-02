@@ -11,6 +11,8 @@ if ! flock -w 2400 9; then
     exit 1
 fi
 # If the server stopped in the middle of an upload, Git is still waiting there. First go back to the last good state.
+# Git may also have left a lock behind. It would stop every later upload, and nobody needs one for 10 minutes.
+find .git -name '*.lock' -mmin +10 -delete 2>/dev/null
 git rebase --abort 2>/dev/null
 
 python3 recorder.py run

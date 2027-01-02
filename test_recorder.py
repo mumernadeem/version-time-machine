@@ -16,7 +16,7 @@ A, B = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
 
 class FakeRegistry(BaseHTTPRequestHandler):
-    tags, fail_next, seen = {}, [], []
+    tags, fail_next, seen, names = {}, [], [], set()
 
     def log_message(self, *args):
         pass
@@ -36,6 +36,7 @@ class FakeRegistry(BaseHTTPRequestHandler):
     def do_HEAD(self):
         auth = self.headers.get("Authorization")
         self.seen.append((self.path, auth))
+        self.names.add(self.headers.get("User-Agent"))
         if self.path.startswith("/moved/"):
             return self.reply(200, [("Docker-Content-Digest", A)])
         if auth != "Bearer free":
@@ -53,7 +54,7 @@ class FakeRegistry(BaseHTTPRequestHandler):
 
 class RecorderTest(unittest.TestCase):
     def setUp(self):
-        FakeRegistry.tags, FakeRegistry.fail_next, FakeRegistry.seen = {"1.0.0": A}, [], []
+        FakeRegistry.tags, FakeRegistry.fail_next, FakeRegistry.seen, FakeRegistry.names = {"1.0.0": A}, [], [], set()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeRegistry)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.host = f"127.0.0.1:{self.server.server_port}"
@@ -88,6 +89,10 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual([self.run_once(), self.run_once()], [0, 0])
         self.assertEqual(self.rows(), [("found", A)] * 2)
         self.assertEqual(self.changes(), [])
+
+    def test_every_registry_can_see_who_asks(self):
+        self.run_once()
+        self.assertEqual(FakeRegistry.names, {"version-time-machine/0.1 (+https://version-time-machine.com)"})
 
     def test_new_content_is_a_change(self):
         self.run_once()

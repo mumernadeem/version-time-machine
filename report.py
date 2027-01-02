@@ -15,8 +15,8 @@ from datetime import date
 import describe
 import explain
 import explanations
-from first_seen import SITE
 from history import short_name
+from recorder import SITE
 
 HERE = pathlib.Path(__file__).resolve().parent
 WHAT = {"security": "security fixes", "older": "older parts than before", "system": "another release of the system",

@@ -352,6 +352,7 @@ class WebsiteTest(unittest.TestCase):
             if headers.get("Content-Type", "").startswith("text/html"):
                 page = Page(body)
                 self.assertEqual(page.tags.count("h1"), 1, address)
+                self.assertIn("trademarks of Docker, Inc.", body, address)
                 todo += page.links
         self.assertGreater(len(seen), 12)
 
@@ -467,7 +468,7 @@ class WebsiteTest(unittest.TestCase):
 
 class AddressTest(unittest.TestCase):
     def test_the_address_is_the_same_in_every_file(self):
-        site = first_seen.SITE
+        site = recorder.SITE
         name = site.removeprefix("https://")
         for path, expected in (
                 ("README.md", f"- **Website:** {site}\n"),
