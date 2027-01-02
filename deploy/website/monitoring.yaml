@@ -46,11 +46,17 @@ spec:
           annotations:
             summary: More than 5% of the checks failed in the newest recording.
         - alert: ClockLate
-          expr: time() - max(vtm_clock_last_check_timestamp_seconds > 0) > 3 * 3600
+          expr: time() - max(vtm_clock_last_check_timestamp_seconds) > 3 * 3600  # it is 0 if the file is damaged
           for: 10m
           labels: {severity: critical}
           annotations:
             summary: Nobody has looked for new versions for more than 3 hours. Look at data/hourly.log on the server.
+        - alert: ClockImageLate
+          expr: time() - max(vtm_clock_oldest_check_timestamp_seconds) > 24 * 3600
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: We could not look at one of the images for more than a day. After 2 days, it leaves the rule for Renovate.
         - alert: LookerDown
           expr: kube_deployment_status_replicas_available{namespace="website",deployment="looker"} < 1
           for: 15m
@@ -62,4 +68,4 @@ spec:
           for: 10m
           labels: {severity: warning}
           annotations:
-            summary: A saved recording cannot be read. The log of the website names the file.
+            summary: A saved file cannot be read. The log of the website names it, and so does /api/v1/status.
