@@ -158,6 +158,79 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn("Not one check has worked yet", page)
         self.assertEqual(self.json("/api/v1/images/quay.io/a/b:1")[1]["status"], "unknown")
 
+    def watch(self, last):
+        for path, data in (("seen/checks.json", {"ghcr.io/acme/app": last}), ("seen/ghcr.io/acme/app.json", {
+                "watched_since": "2027-01-01T00:00:00Z", "known_at_start": ["1.0.0"], "seen": {}, "gone": {}, "contents": {}})):
+            (self.data / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.data / path).write_text(json.dumps(data), encoding="utf-8")
+
+    def explain_change(self, name, **more):
+        path = self.data / "inside" / "2027-01" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"image": PG, "old_digest": A, "new_digest": B, "noticed": "2027-01-04T00:17:00Z", "source": "recorder",
+                                    "level": "packages", "marks": ["packages"], "headline": "x", "groups": [], "fixes": [],
+                                    "looked_at": "2027-01-04T00:47:00Z", **more}), encoding="utf-8")
+
+    def test_failed_checks_are_shown(self):
+        self.assertNotIn("checks failed.", self.get("/")[2])
+        self.record("2027-01-06T01:17:00Z", {PG: "error", APP: "error"})
+        self.start()
+        self.assertEqual(json.loads(self.get("/api/v1/status")[2])["last_recording_checks"], {"found": 0, "missing": 0, "error": 2})
+        for page in ("/", "/changes"):
+            self.assertIn("In the newest recording, 2 of 2 checks failed.", self.get(page)[2])
+
+    def test_when_we_last_looked_for_new_versions(self):
+        for last, late in (("2027-01-06T08:47:00Z", False), ("2027-01-02T08:47:00Z", True)):
+            self.watch(last)
+            page = self.get("/seen/ghcr.io/acme/app")[2]
+            self.assertIn(last, page)
+            self.assertEqual("could not look at this image since" in page, late)
+            self.assertEqual("(we could not look at it since 2 Jan 2027)" in self.get("/renovate")[2], late)
+            self.assertEqual(json.loads(self.get("/api/v1/seen/ghcr.io/acme/app")[2])["last_checked"], last)
+        checks = {"ghcr.io/acme/app": "2027-01-02T08:47:00Z", "ghcr.io/acme/b": "2027-01-06T08:47:00Z"}
+        for text, newest, oldest in ((json.dumps(checks), "2027-01-06T08:47:00Z", "2027-01-02T08:47:00Z"), (json.dumps(checks)[:50], None, None)):
+            (self.data / "seen" / "checks.json").write_text(text, encoding="utf-8")
+            numbers = dict(line.split() for line in self.get("/metrics")[2].splitlines() if line.startswith("vtm_clock_"))
+            for name, time in (("last", newest), ("oldest", oldest)):  # half a file: 0 raises the alarm
+                self.assertEqual(int(numbers[f"vtm_clock_{name}_check_timestamp_seconds"]), int(history.parse_time(time).timestamp()) if time else 0)
+        self.assertIn("We cannot see when we last looked at this image.", self.get("/seen/ghcr.io/acme/app")[2])
+        (self.data / "seen" / "checks.json").write_text('{"ghcr.io/acme/b": "2027-01-06T08:47:00Z"}', encoding="utf-8")
+        self.assertIn("We do not look at this image any more.", self.get("/seen/ghcr.io/acme/app")[2])
+
+    def test_a_removed_version_in_the_answer_for_robots(self):
+        self.record("2027-01-06T01:17:00Z", {PG: "missing", APP: A})
+        self.start()
+        answer = json.loads(self.get(f"/api/v1/check?image={PG}&digest={B}")[2])
+        self.assertEqual((answer["status"], answer["last_answer"]), ("missing", "2027-01-06T00:17:00Z"))
+
+    def test_the_day_of_the_look_up(self):
+        self.explain_change("x.json")
+        self.start()
+        self.assertIn("On 4 Jan 2027, we knew of no security fix that it misses.", self.get(f"/image/{PG}?have={A}")[2])
+        self.assertEqual(json.loads(self.get(f"/api/v1/check?image={PG}&digest={A}")[2])["looked_at"], "2027-01-04T00:47:00Z")
+
+    def test_the_numbers_of_a_month_name_their_gaps(self):
+        self.explain_change("x.json", level="unknown", marks=["unknown"], groups=None)
+        self.record("2027-01-06T01:17:00Z", {PG: C, APP: A})
+        self.start()
+        page = self.get("/")[2]
+        self.assertIn("In 1 of these changes, we cannot see every security fix. We have not looked into 1 more change yet. ", page)
+
+    def test_a_list_of_changes_names_only_the_first_parts(self):
+        group = {"type": "deb", "kind": "updated", "old": "1", "new": "2", "fixes": 0}
+        self.explain_change("x.json", groups=[{**group, "name": f"part-{n}", "packages": [f"part-{n}"]} for n in range(40)])
+        self.start()
+        for path, most in (("/changes", 6), ("/inside/x", 40)):
+            self.assertEqual(len(set(re.findall(r"part-\d+", self.get(path)[2]))), most, path)
+
+    def test_a_damaged_explanation_is_reported(self):
+        self.explain_change("x.json")
+        (self.data / "inside" / "2027-01" / "bad.json").write_text("{", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.start()
+        self.assertEqual(json.loads(self.get("/api/v1/status")[2])["damaged_files"], ["bad.json"])
+        self.assertIn("vtm_damaged_files 1\n", self.get("/metrics")[2])
+
     def test_damaged_file_is_skipped_and_reported(self):
         (self.data / "daily" / "2027-01-03T001700Z.csv").write_text("checked_at,image,status,digest,error\nx,y,z,,\n")
         bad_time = self.record("2027-01-03T121700Z", {PG: C})

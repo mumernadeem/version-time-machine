@@ -16,7 +16,10 @@ git rebase --abort 2>/dev/null
 python3 recorder.py run
 result=$?
 
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ -e .git ] && ! git rev-parse --is-inside-work-tree >/dev/null; then  # Git itself says why
+    echo "Git does not work here. The recording is saved on this server, but not in Git."
+    result=1
+elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git add data/daily || result=1
     if ! git diff --cached --quiet -- data/daily; then
         git commit -q -m "Recording $(date -u +%Y-%m-%dT%H:%MZ)" -- data/daily || result=1

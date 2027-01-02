@@ -33,8 +33,9 @@ def find_marks(change, fixes):
     if change.get("partial"):  # robots must know that there can be more
         return marks + ["unknown"]
     marks = marks or (["packages"] if change["packages"] else ["nothing"])
-    # Nobody lists the fixes of this system, or we see only the packages of the system and not the program itself.
-    return marks + ["unknown"] if fixes is None and change["packages"] or change.get("only_system") else marks
+    # Nobody lists the fixes of this system, or we see only the packages of the system and not the program itself, or a package
+    # is inside in several versions and we cannot tell which one became which.
+    return marks + ["unknown"] if fixes is None and change["packages"] or change.get("only_system") or change.get("unsure") else marks
 
 
 def complete(marks, groups):
@@ -97,7 +98,8 @@ def headline(change, fixes, groups, marks):
         kinds = {g["kind"] for g in groups}
         sentences.append(f"{many(len(groups), 'part')} inside {was(len(groups))} {kinds.pop() if len(kinds) == 1 else 'changed'}.")
         if fixes is not None:
-            sentences.append("None of the updates is a known security fix." if all(g["type"] in inside.SYSTEM_TYPES for g in groups)
+            sentences.append("One of them is inside in several versions, so we cannot tell if it brought a security fix." if change.get("unsure") else
+                             "None of the updates is a known security fix." if all(g["type"] in inside.SYSTEM_TYPES for g in groups)
                              else "We look up security fixes only for the packages of the system, and we found none.")
     elif not sentences:
         same, rest = (("The list of packages is the same.", "Only files, settings or the build itself changed.")

@@ -124,6 +124,11 @@ class Image:
         """When the status and the digest were last seen. Later checks may have failed."""
         return self.periods[-1]["last_seen"] if self.periods else None
 
+    @property
+    def last_found(self):
+        """When the newest content was last seen. Later the tag can be gone, or the checks can have failed."""
+        return next((p["last_seen"] for p in reversed(self.periods) if p["digest"]), None)
+
     def day_list(self, today):
         """Return (day, result) for every day since the first check, gaps included."""
         end = today if self.watched else date.fromisoformat(self.last_checked[:10])

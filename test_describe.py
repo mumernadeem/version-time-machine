@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -39,16 +40,16 @@ class Base(unittest.TestCase):
         self.server = FakeRegistry()
         self.addCleanup(setattr, inside.Registry.__init__, "__defaults__", inside.Registry.__init__.__defaults__)
         inside.Registry.__init__.__defaults__ = (self.server,)
-        security = Security("test_debian")
-        security.setUp()
-        self.addCleanup(security.doCleanups)
-        self.sources = security.sources
+        self.security = Security("test_debian")
+        self.security.setUp()
+        self.addCleanup(self.security.doCleanups)
+        self.sources = self.security.sources
         self.old, self.new = self.server.build(OLD), self.server.build(NEW, scanner="docker-scout-1.30.0")
 
-    def run_describe(self, most=40):
+    def run_describe(self, most=40, now=NOW):
         screen, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(screen), contextlib.redirect_stderr(errors):
-            code = describe.run(self.folder, self.sources, describe.Builds(self.folder / "cache"), most, lambda: NOW)
+            code = describe.run(self.folder, self.sources, describe.Builds(self.folder / "cache"), most, lambda: now)
         return code, screen.getvalue(), errors.getvalue()
 
     def saved(self):
@@ -106,6 +107,43 @@ class Describe(Base):
         self.assertIn("The rest follows next time.\nLooked inside 1 change, 2 failed.", screen)
         with mock.patch.object(self.sources, "between", side_effect=RuntimeError("too few free requests left at this registry")):
             self.assertIn("Looked inside 0 changes, 1 failed.", self.run_describe(most=1)[1])  # here, the limit counts
+
+    def test_an_alarm_if_a_change_waits_for_days(self):
+        """If the address of a public list changes, one try per hour can fail for ever. Nobody would know why the page stays empty."""
+        self.record_many(2)
+        down = mock.patch.object(self.sources, "between", side_effect=fixes.NotNow("one of the public security lists cannot be read now"))
+        for now, expected in (("2027-01-04T01:00:00Z", 0), ("2027-01-06T00:17:00Z", 0), ("2027-01-06T00:18:00Z", 1)):
+            with down:
+                code, _, errors = self.run_describe(now=now)
+            self.assertEqual((code, "2 changes wait for more than 2 days." in errors), (expected, bool(expected)), now)
+        self.assertEqual(self.run_describe(now="2027-01-06T01:00:00Z")[0], 0)
+
+    def test_an_alarm_if_too_many_changes_wait(self):
+        """Each of them would work, but they never get their turn."""
+        self.record_many(3)
+        for now, expected in (("2027-01-06T00:17:00Z", 0), ("2027-01-06T00:18:00Z", 1)):
+            code, screen, errors = self.run_describe(most=1, now=now)
+            self.assertIn("The rest follows next time.\nLooked inside 1 change, 0 failed.", screen)
+            self.assertEqual((code, "1 change waits for more than 2 days." in errors), (expected, bool(expected)), now)
+
+    def test_a_public_list_with_a_new_address(self):
+        """The old address then says 404, as for a list that nobody publishes. But this one worked before. So we must wait, and not
+        write down for ever that nobody can look up the fixes."""
+        self.record_many(1)
+        with mock.patch.object(fixes.recorder, "request", side_effect=urllib.error.HTTPError("x", 404, "Not Found", {}, io.BytesIO())):
+            with self.assertRaises(OSError) as raised:
+                fixes.download(fixes.DEBIAN)
+            self.assertNotIsInstance(raised.exception, FileNotFoundError)  # Debian always has a list
+            with self.assertRaises(FileNotFoundError):
+                fixes.download(fixes.REDHAT.format(version=10))
+        self.sources.load(Security.DEBIAN)  # it worked before
+        self.security.answers.clear()
+        self.security.time += fixes.KEEP_HOURS * 3600 * 10 ** 6
+        for err in (OSError("no answer"), FileNotFoundError("404")):
+            self.sources.fetch, self.sources.silent = mock.Mock(side_effect=err), {}
+            for _ in range(2):
+                self.assertIn("one of the public security lists cannot be read now (debian)", self.run_describe()[2])
+            self.assertEqual((self.saved(), self.sources.fetch.call_count), ([], 1))  # and we do not ask again at once
 
     def test_a_list_must_be_newer_than_the_change(self):
         """The makers can build an image again some minutes after a fix came out. A list from this morning does not know it."""
@@ -361,6 +399,9 @@ class Pages(Base):
         body = b"".join(self.app({"REQUEST_METHOD": "GET", "PATH_INFO": path, "QUERY_STRING": query}, start))
         return result["code"], body.decode(), result["headers"]
 
+    def saved_change(self):
+        return next(path for path in self.saved() if path.stem == self.id)
+
     def test_the_pages(self):
         for path, texts in {
                 "/": ["The version number stays the same", "January 2027", "The updated packages contain fixes for 2 known security problems.",
@@ -455,7 +496,8 @@ class Pages(Base):
         csv_file(self.folder, "2027-01-05", self.only_others(self.new))
         self.run_describe()
         self.assertEqual(read().replace("- We left out changes that brought nothing new for Linux on normal Intel and AMD computers: 1. They "
-                                        "were only for Windows or for other processor types, such as ARM, RISC-V or PowerPC.\n", ""), text)
+                                        "were only for Windows or for other processor types, such as ARM, RISC-V or PowerPC.\n", "")
+                         .replace("to 5 January 2027", "to 4 January 2027"), text)
         self.assertNotEqual(read(), text)
         path = next(p for p in self.saved() if p.stem == self.id)
         for source, opened in (("recorder", True), ("docker-archive", False)):  # from the archive, we read only the published lists
@@ -466,6 +508,22 @@ class Pages(Base):
         self.assertIn("we read the packages from the image itself, but not for changes from Docker's archive.", read())
         with self.assertRaisesRegex(SystemExit, "no explained changes in 2027-02"):
             read("2027-02")
+
+    def test_a_report_says_what_is_missing_in_it(self):
+        def read():
+            screen = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            with contextlib.redirect_stdout(screen), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(report.main(["2027-01", "--data", str(self.folder)]), 0)
+            return screen.buffer.getvalue().decode("utf-8"), errors.getvalue()
+        text, errors = read()
+        self.assertIn("- Our own recordings of this month are from 3 January to 4 January 2027. Days without one: 0.\n", text)
+        self.assertNotIn("not in this report", text + errors)
+        for day, digest in (("2027-01-07", self.old), ("2027-02-01", self.new)):  # nobody looked into these changes yet
+            csv_file(self.folder, day, digest)
+        text, errors = read()
+        self.assertIn("- Our own recordings of this month are from 3 January to 7 January 2027. Days without one: 2.\n", text)
+        self.assertIn("- 1 more change of this month is not in this report, because nobody has looked inside yet.\n", text)
+        self.assertIn("1 more change of this month is not in this report", errors)
 
     def test_the_api(self):
         answer = json.loads(self.get("/api/v1/check", f"image=shop:1.0&digest={self.old}")[1])
@@ -620,6 +678,15 @@ class Pages(Base):
         self.assertIn(f"/inside/{self.id}", month)
         self.assertNotIn("Newest changes", month)  # nothing is newer than this list
 
+    def test_every_line_of_the_instructions_works_alone(self):
+        """Somebody copied only the second line and got "No such file", because the first one had changed the folder."""
+        folder = website.SOURCE.rpartition("/")[2]  # "git clone" makes it
+        lines = f"git clone --depth 1 {website.SOURCE}\nkubectl get pods -A -o json | python3 {folder}/check.py"
+        readme = (website.HERE / "README.md").read_text(encoding="utf-8")
+        for text, before, after, uses in ((self.get("/")[1], '<pre tabindex="0">', "</pre>", 1), (readme, "```sh\n", "\n```\n", 3)):
+            self.assertIn(before + lines + after, text)
+            self.assertEqual(re.findall(r"python3 (\S*check\.py)", text), [f"{folder}/check.py"] * uses)
+
     def test_a_month_in_which_only_other_computers_got_new_content(self):
         csv_file(self.folder, "2027-02-03", self.only_others(self.new))
         self.run_describe()
@@ -631,8 +698,11 @@ class Pages(Base):
     def test_a_damaged_file_does_not_stop_the_website(self):
         for name, text in (("bad", "{"), ("list", "[]"), ("empty", "{}")):
             (self.folder / "inside" / "2027-01" / f"{name}.json").write_text(text, encoding="utf-8")
+        describe.write_json(self.saved_change(), {**json.loads(self.saved_change().read_text(encoding="utf-8")), "groups": None})
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertIn("1 change found", self.get("/changes")[1])
+            for path in ("/", f"/inside/{self.id}", f"/image/{IMAGE}"):
+                self.assertEqual(self.get(path)[0], "200", path)
         self.assertIn("Skipped bad.json", errors.getvalue())
 
     def test_a_change_that_nobody_looked_into_yet(self):

@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 from email.message import Message
+from unittest import mock
 
 import first_seen
 import inside
@@ -23,6 +24,7 @@ class FakeList:
 
     def __init__(self):
         self.versions, self.broken_page, self.contents, self.slow, self.answered = [], None, {}, None, ""
+        self.hidden, self.refused = (), 403  # the registry does not show the content of these versions
 
     def __call__(self, url, method="GET", token=None):
         headers, body = Message(), b""
@@ -30,6 +32,8 @@ class FakeList:
             self.answered = self.slow()
         if "/manifests/" in url:
             version = url.rpartition("/")[2]
+            if version in self.hidden:
+                raise urllib.error.HTTPError(url, self.refused, "", headers, io.BytesIO())
             headers["Docker-Content-Digest"] = "sha256:" + self.contents.get(version, "a") * 64
         else:
             start = int(url.partition("last=")[2].partition("&")[0] or 0)
@@ -54,7 +58,7 @@ class Clock(unittest.TestCase):
     def run_at(self, time, *versions):
         self.server.versions = list(versions)
         with contextlib.redirect_stdout(io.StringIO()) as screen, contextlib.redirect_stderr(io.StringIO()) as errors:
-            first_seen.run(self.folder, [APP], time if callable(time) else lambda: time)
+            self.code = first_seen.run(self.folder, [APP], time if callable(time) else lambda: time)
         return screen.getvalue() + errors.getvalue()
 
     def record(self):
@@ -239,6 +243,76 @@ class Clock(unittest.TestCase):
                          ["1.2.3", "v1.2.3.4", "2027.1.0"])
         self.assertEqual([(r["matchDatasources"], r["matchUpdateTypes"], "changelogUrl" in r) for r in rules[1:]],
                          [(["custom.firstseen"], ["digest"], True), (["custom.firstseen"], ["pinDigest"], False)])
+
+    def test_a_registry_that_hides_the_content(self):
+        """We saw the names, but nobody looked at the content. So we must not say that we looked. Otherwise, replaced content would
+        keep its old time in the rule for Renovate."""
+        self.run_at(DAY(1), "1.0.0", "1.1.0")
+        self.server.contents["1.1.0"], self.server.hidden = "f", {"1.0.0", "1.1.0", "1.2.0"}
+        for day in (2, 4):
+            self.assertIn("could not check ghcr.io/shop/app: ValueError: the registry shows the content of only 0 of 3 versions",
+                          self.run_at(DAY(day), "1.0.0", "1.1.0", "1.2.0"))
+            self.assertEqual(self.code, 1)
+            self.assertEqual(self.ruled(), [APP] if day == 2 else [])
+        self.assertEqual(self.for_renovate(), {"1.0.0": (DAY(1), "a"), "1.1.0": (DAY(1), "a")})
+        self.server.hidden = {"1.0.0"}  # one of them is no reason to stop, but the log must name it
+        self.assertIn("could not see the content of 1 of 3 versions of ghcr.io/shop/app: 1.0.0", self.run_at(DAY(5), "1.0.0", "1.1.0", "1.2.0"))
+        self.assertEqual((self.code, self.for_renovate()), (0, {"1.0.0": (DAY(1), "a"), "1.1.0": (DAY(5), "f"), "1.2.0": (DAY(5), "a")}))
+
+    def test_a_version_without_content(self):
+        """Its makers deleted only the content and left the name. That is an answer, and no reason to stop with this image."""
+        self.run_at(DAY(1), "1.0.0")
+        self.server.hidden, self.server.refused = {"1.0.0"}, 404
+        screen = self.run_at(DAY(2), "1.0.0", "1.0-slim")
+        self.assertEqual(self.code, 0)
+        self.assertIn("ghcr.io/shop/app: new 1.0-slim\nChecked 1 images, 0 failed.\n", screen)
+        self.assertNotIn("could not", screen)
+        # But if it has the content of no version at all, something is wrong with the registry, and nobody looked.
+        self.server.hidden = {"1.0.0", "1.0-slim", "1.0-other"}
+        screen = self.run_at(DAY(3), "1.0.0", "1.0-slim", "1.0-other")
+        self.assertIn("could not check ghcr.io/shop/app: ValueError: the registry has the content of no version", screen)
+        self.assertEqual((self.code, list(self.record()["seen"])), (1, ["1.0-slim"]))
+        self.assertEqual(list(self.record()["seen"]), ["1.0-slim"])
+
+    def test_an_image_that_left_the_rule_is_an_alarm(self):
+        """One of many images fails for days. Its users get no waiting time any more, so somebody must hear about it."""
+        others = [f"ghcr.io/shop/other{n}" for n in range(9)]
+        self.server.versions = ["1.0.0"]
+        for day, answer, expected in ((1, {}, 0), (2, {APP}, 0), (4, {APP}, 1), (5, set(), 0)):
+            def check(folder, repository, clock, before):
+                if repository in answer:
+                    raise ValueError("strange")
+                return ""
+            with mock.patch.object(first_seen, "check", check), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(first_seen.run(self.folder, [APP, *others], lambda: DAY(day)), expected, day)
+            self.assertEqual("Nobody could look at these images for 2 days or more: ghcr.io/shop/app" in errors.getvalue(), expected == 1)
+
+    def test_an_image_with_a_wrong_name_is_an_alarm(self):
+        """It never worked, so it never left the rule either. Only the log named it."""
+        def check(folder, repository, clock, before):
+            if repository.endswith("typo"):
+                raise ValueError("no such image")
+            return ""
+        with mock.patch.object(first_seen, "check", check), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+            code = first_seen.run(self.folder, ["ghcr.io/a/typo", *(f"ghcr.io/shop/app{n}" for n in range(9))], lambda: DAY(1))
+        self.assertEqual(code, 1)
+        self.assertIn("Not one look at these images has worked yet: ghcr.io/a/typo\n", errors.getvalue())
+
+    def test_an_alarm_if_the_few_that_had_their_turn_failed(self):
+        """Each failure took long, so only one of 10 images had its turn. It failed, and we said that this run was fine."""
+        def check(folder, repository, clock, before):
+            first_seen.time.passed = first_seen.MOST_SECONDS + 1
+            raise ValueError("too slow")
+        with mock.patch.object(first_seen, "check", check), mock.patch.object(first_seen, "time") as time, \
+                contextlib.redirect_stdout(io.StringIO()) as screen, contextlib.redirect_stderr(io.StringIO()):
+            time.passed, time.monotonic = 0, lambda: first_seen.time.passed
+            code = first_seen.run(self.folder, [f"ghcr.io/shop/app{n}" for n in range(10)], lambda: DAY(1), workers=1)
+        self.assertEqual((code, screen.getvalue()), (1, "Checked 1 images, 1 failed. 9 follow next time.\n"))
+
+    def test_an_empty_list_of_images(self):
+        with self.assertRaisesRegex(SystemExit, "The list of images is empty"):
+            first_seen.run(self.folder, [], lambda: DAY(1))
 
     def test_who_is_in_the_rule(self):
         self.run_at(DAY(1), "1.0", "1.1-alpine")

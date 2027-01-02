@@ -4,6 +4,7 @@
 #   sh check.sh agent 100.x.x.x 100.y.y.y      for a worker
 # The addresses are the Tailscale addresses of the other servers. It tests the way to them.
 role=${1:-server}
+case $role in server | agent) ;; *) echo "Write server or agent first, and then the addresses."; exit 1 ;; esac
 [ $# -eq 0 ] || shift
 # The main server also opens ports 80 and 443 for the website.
 if [ "$role" = server ]; then need=4096 web="80 443"; else need=1024 web=; fi

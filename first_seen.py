@@ -177,7 +177,7 @@ def read_record(folder, repository):
 
 def check(folder, repository, clock, before):
     """Look at one image. Return a line for the log, or raise an error."""
-    registry, questions = inside.Registry(repository + ":latest"), []
+    registry, questions, deleted = inside.Registry(repository + ":latest"), [], set()
 
     @functools.cache
     def digest_of(version):
@@ -187,7 +187,9 @@ def check(folder, repository, clock, before):
         try:
             found = registry.get("manifests", version, "HEAD")[1].get("Docker-Content-Digest", "")
             return found if inside.DIGEST.fullmatch(found) else None
-        except (OSError, HTTPException):
+        except (OSError, HTTPException) as err:
+            if getattr(err, "code", None) == 404:  # only the name is still there. That is an answer, too
+                deleted.add(version)
             return None  # the time is what counts
     old, versions, now = read_record(folder, repository), list_versions(registry), clock()
     draft = update(old, versions, now, before, lambda version: None)
@@ -195,6 +197,13 @@ def check(folder, repository, clock, before):
     asked = hourly + whose_turn(draft, daily, now)
     for version in asked:  # first the versions that we follow, so that very many new names cannot use up the questions
         digest_of(version)
+    if deleted and not any(map(digest_of, asked + daily[:5])):
+        raise ValueError("the registry has the content of no version")
+    hidden = [version for version in hourly if not digest_of(version) and version not in deleted]
+    if len(hidden) * 2 > len(hourly):  # then we did not look. Otherwise, replaced content would keep its old and trusted time
+        raise ValueError(f"the registry shows the content of only {len(hourly) - len(hidden)} of {len(hourly)} versions")
+    if hidden:
+        print(f"  could not see the content of {len(hidden)} of {len(hourly)} versions of {repository}: {' '.join(hidden[:8])}", file=sys.stderr)
     update(old, versions, now, before, digest_of)  # then the other new names
     now = clock()  # later than every answer, so that no time is too early
     new = follow(update(old, versions, now, before, digest_of), asked, now, digest_of)
@@ -227,10 +236,12 @@ def read_repositories(path):
 
 
 def run(folder, repositories, now, workers=6):
+    if not repositories:
+        sys.exit("The list of images is empty.")
     path = folder / "seen" / "checks.json"
     checks = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     checks = {name: checks[name] for name in repositories if name in checks}
-    failed, late, end = 0, 0, time.monotonic() + MOST_SECONDS
+    failed, late, never, end = 0, 0, [], time.monotonic() + MOST_SECONDS
 
     def look(repository):
         if time.monotonic() > end:
@@ -252,6 +263,7 @@ def run(folder, repositories, now, workers=6):
                     print(line)
             except Exception as err:  # one strange answer must not stop the others
                 failed += 1
+                never += [waiting[done]] * (waiting[done] not in checks)
                 print(f"  could not check {waiting[done]}: {type(err).__name__}: {err}", file=sys.stderr)
     first_day = (datetime.fromisoformat(now()[:10]) - timedelta(days=LEAVE_DAYS)).isoformat()
     useful = [name for name in repositories if checks.get(name, "") > first_day and has_full_versions(folder, name)]
@@ -261,7 +273,13 @@ def run(folder, repositories, now, workers=6):
     draft.write_text(json.dumps(make_rules(useful), indent=2) + "\n", encoding="utf-8", newline="\n")
     draft.replace(rules)
     print(f"Checked {len(repositories) - late} images, {failed} failed." + (f" {late} follow next time." if late else ""))
-    return 1 if failed > len(repositories) * 0.2 else 0
+    lost = [name for name in repositories if name in checks and checks[name] <= first_day]  # nobody waits for their new versions now
+    if lost:
+        print(f"Nobody could look at these images for {LEAVE_DAYS} days or more: {' '.join(lost)}", file=sys.stderr)
+    if never:  # perhaps somebody wrote its name with a mistake
+        print(f"Not one look at these images has worked yet: {' '.join(sorted(never))}", file=sys.stderr)
+    # Count only the images that had their turn. If each failure takes long, only a few have one, and all of them can fail.
+    return 1 if lost or never or failed > (len(repositories) - late) * 0.2 else 0
 
 
 def with_digest(folder, repository):

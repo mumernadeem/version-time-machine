@@ -29,8 +29,9 @@ COPY = re.compile(r"^(?P<image>[^@\s]+:[\w][\w.-]*)@(?P<digest>sha256:[0-9a-f]{6
 
 
 def read_pods(data):
-    """Return {(image, digest): [where it runs, ...]} from "kubectl get pods -o json", and the images without a version name."""
-    found, unnamed = {}, set()
+    """Read "kubectl get pods -o json". Return {(image, digest): [where it runs, ...]}, and the names of the images that we cannot
+    check: those without a version name, and those without a digest from a registry."""
+    found, unnamed, local, waiting = {}, set(), set(), set()
     for pod in data.get("items", [data]):
         names = {c["name"]: c["image"] for part in ("initContainers", "containers", "ephemeralContainers")
                  for c in pod.get("spec", {}).get(part) or []}
@@ -39,8 +40,9 @@ def read_pods(data):
             for container in status.get(part) or []:
                 # Without "@", it is only the local number of an image that somebody loaded by hand. No registry knows it.
                 digest = re.search(r"@(sha256:[0-9a-f]{64})$", container.get("imageID", ""))
-                image, pinned, _ = names.get(container["name"], container.get("image", "")).partition("@")
+                image, pinned, _ = names.pop(container["name"], container.get("image", "")).partition("@")
                 if not digest or not image:
+                    (local if container.get("imageID") or pinned or "running" in (container.get("state") or {}) else waiting).add(image)
                     continue
                 if ":" not in image.rpartition("/")[2]:
                     if pinned:  # somebody wrote only a digest, so we do not know which version it should be
@@ -49,21 +51,28 @@ def read_pods(data):
                     image += ":latest"
                 where = f"{pod['metadata'].get('namespace', 'default')}/{pod['metadata']['name']}"
                 found.setdefault((full_name(image), digest.group(1)), []).append(where)
-    return found, unnamed
+        for name in names.values():  # the pod has not started
+            (local if "@" in name else waiting).add(name.partition("@")[0])
+    checked = {image for image, _ in found}  # the same version often runs in another pod already. Then we do not name it again
+    local |= {name for name in waiting if full_name(name if ":" in name.rpartition("/")[2] else name + ":latest") not in checked}
+    return found, unnamed, local - {""}
 
 
 def read_names(lines):
-    found, bad = {}, []
+    """Read lines such as name:version@sha256:... Return {(image, digest): []}, and the names without a digest from a registry."""
+    found, local, bad = {}, set(), []
     for line in lines:
         line = line.strip().strip("'\"")
         match = COPY.match(line)
         if match:
             found.setdefault((full_name(match["image"]), match["digest"]), [])
+        elif line.endswith("@<none>") and line.count("<none>") == 1:
+            local.add(line.partition("@")[0])
         elif line and "<none>" not in line:
             bad.append(line)
     if bad:
         sys.exit("Write each image as name:version@sha256:...\n  " + "\n  ".join(bad[:5]))
-    return found
+    return found, local
 
 
 def find_state(registry, digest, newest, platform):
@@ -105,7 +114,9 @@ def check(image, digest, sources, platform, layers=None):
         if old["image_digest"] == new["image_digest"]:  # we compare only the first image, for example of linux/arm/v5
             raise inside.NoList(f"only some of its images for {platform} are new")
         change = inside.compare(old, new)
+        sources.know_all_until(new["built"])
         result["fixes"] = [] if change["partial"] else sources.between(old["system"], new["system"], change["packages"])
+        change["unsure"] = not change["partial"] and sources.unsure  # it belongs to the last answer of between()
         result["story"] = explain.story(change, result["fixes"])
         result["complete"] = explain.complete(result["story"]["marks"], result["story"]["groups"])
         result["built"] = {"yours": old["built"], "newest": new["built"]}
@@ -121,10 +132,10 @@ def check(image, digest, sources, platform, layers=None):
     return result
 
 
-def say(*lines):
+def say(*lines, file=None):
     """Print lines with words from strangers in them. Hidden characters could give orders to the terminal or fake a line."""
     for line in lines:
-        print("".join(char if char.isprintable() else "?" for char in line))
+        print("".join(char if char.isprintable() else "?" for char in line), file=file)
 
 
 def print_result(result, places):
@@ -153,31 +164,43 @@ def print_result(result, places):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Find copies that miss fixes although the version is the same.")
     parser.add_argument("images", nargs="*", help="name:version@sha256:...")
-    parser.add_argument("--platform", default="linux/amd64", help="for example linux/arm64")
+    parser.add_argument("--platform", help="for example linux/arm64. Without it: linux/amd64, normal Intel and AMD computers")
     parser.add_argument("--json", action="store_true", help="print the result for other programs")
     parser.add_argument("--deep", action="store_true",
                         help="download images whose makers publish no package list, to look inside them")
     parser.add_argument("--fail", action="store_true",
-                        help="end with an error if security fixes are missing, or if we cannot see that in an old copy")
+                        help="end with an error if security fixes are missing, if we cannot see that in an old copy, "
+                             "or if no image could be checked")
     parser.add_argument("--cache", type=pathlib.Path, default=pathlib.Path.home() / ".cache" / "version-time-machine")
     args = parser.parse_args(argv)
+    platform = args.platform or "linux/amd64"
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # some terminals do not know every character
-    unnamed, nameless = (), 0
+    unnamed, nameless, pods = (), 0, False
     if args.images:
-        copies = read_names(args.images)
+        copies, local = read_names(args.images)
     else:
         if sys.stdin.isatty():
             parser.error("give an image, or send a list of pods to this program (see the top of this file)")
         text = sys.stdin.read().lstrip("\ufeff")
-        if text.lstrip().startswith("{"):
-            copies, unnamed = read_pods(json.loads(text))
+        look = 'so nothing was checked. Run the command before the "|" alone and look at its answer.'
+        if not text.strip():  # "kubectl" and "docker" show their errors only on the screen
+            sys.exit(f"Nothing arrived, {look}")
+        pods = text.lstrip().startswith("{")
+        if pods:
+            try:
+                copies, unnamed, local = read_pods(json.loads(text))
+            except json.JSONDecodeError:
+                sys.exit(f"This is not one complete list of pods, {look}")
         else:
-            copies = read_names(text.splitlines())
+            copies, local = read_names(text.splitlines())
             nameless = text.count(":<none>@")  # after "docker pull", Docker lists the old copy without its version name
+    if not copies:
+        print("Nothing was checked, because we found no image with both a version name and a digest."
+              + (' Send the answer of "kubectl get pods -A -o json".' if pods and not unnamed and not local else ""), file=sys.stderr)
     sources, results = fixes.Fixes(args.cache), []
     for (image, digest), places in sorted(copies.items()):
-        result = check(image, digest, sources, args.platform, layers=args.cache / "layers" if args.deep else None)
+        result = check(image, digest, sources, platform, layers=args.cache / "layers" if args.deep else None)
         results.append({**result, "used_by": places})
         if not args.json:
             print_result(result, places)
@@ -185,25 +208,36 @@ def main(argv=None):
         print(json.dumps(results, indent=2, ensure_ascii=False))
     old = [r for r in results if r["state"] == "old"]
     missing = {f["id"] for r in old for f in r["fixes"] or []}  # None stands for those without a public number
+    unknown, unclear = sum(r["state"] == "unknown" for r in results), sum(not r["complete"] for r in old)
+    checked = len(results) - unknown
     if not args.json:
-        unknown, unclear = sum(r["state"] == "unknown" for r in results), sum(not r["complete"] for r in old)
         fixes_missing = f"{explain.many(len(missing - {None}), 'different security fix', 'different security fixes')} missing."
         if missing == {None}:
             fixes_missing = "Security fixes without a public number are missing."
         elif unclear and not missing:  # "0 missing" would be wrong if nobody could look them up
             fixes_missing = "We do not know which security fixes are missing."
-        print(f"\n{explain.many(len(results) - unknown, 'image')} checked for {args.platform}. {len(old)} old under the same version name. "
-              f"{fixes_missing}")
+        if checked:
+            print(f"\n{explain.many(checked, 'image')} checked for {platform}. {len(old)} old under the same version name. "
+                  f"{fixes_missing}")
+        elif results:
+            print("\nNothing was checked, so we do not know if a copy is old.")
         if unclear:
             print(f"For {unclear} of the {len(old)} old ones, more fixes can be missing than we see.")
         if unknown:
             print(f"{explain.many(unknown, 'image')} could not be checked.")
-        if unnamed:
-            say(f"Left out, because the pods name only a digest and no version: {', '.join(sorted(unnamed))}.")
-        if nameless:
-            print(f"{explain.many(nameless, 'copy', 'copies')} without a version name left out. After \"docker pull\", a container can still "
-                  "use such an old copy until you create it again.")
-    return 1 if args.fail and any(r["fixes"] or not r["complete"] for r in old) else 0
+    left_out = sys.stderr if args.json else None  # nobody may think that we checked these
+    if unnamed:
+        say(f"Left out, because the pods name only a digest and no version: {', '.join(sorted(unnamed))}.", file=left_out)
+    if local:
+        say(f"Left out, because they have no digest from a registry: {', '.join(sorted(local))}. They were built or loaded by hand, or "
+            "they have not started.", file=left_out)
+    if nameless:
+        say(f"{explain.many(nameless, 'copy', 'copies')} without a version name left out. After \"docker pull\", a container can still "
+            "use such an old copy until you create it again.", file=left_out)
+    if checked and not args.platform and not args.json:  # an image for ARM can be old, while the one for Intel and AMD is not
+        print("This is for normal Intel and AMD processors. For ARM servers, add --platform linux/arm64.")
+    # "Nothing was checked" must never look like "nothing is old".
+    return 1 if not results or (args.fail and (not checked or any(r["fixes"] or not r["complete"] for r in old))) else 0
 
 
 if __name__ == "__main__":

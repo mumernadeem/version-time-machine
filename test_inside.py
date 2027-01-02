@@ -1,13 +1,17 @@
 """Tests for the "what changed inside" part. They need no internet: python3 -m unittest"""
 import bz2
+import calendar
 import contextlib
 import gzip
 import hashlib
 import io
 import json
+import os
 import pathlib
 import sqlite3
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -530,6 +534,15 @@ class Security(unittest.TestCase):
             return self.answers[url]
         return fixes.Fixes(self.folder, fetch, clock=lambda: self.time)
 
+    def with_an_older_list(self):
+        """Our saved copy of Debian's list is from midnight. The fixes came out at 00:30, and our new build is from 00:56. Now it is 08:00."""
+        today, midnight = self.answers[fixes.DEBIAN], calendar.timegm((2026, 12, 16, 0, 0, 0))
+        self.answers[fixes.DEBIAN], self.time = today.replace(b"3.5.10-1~deb13u1", b"3.5.99-1"), midnight
+        self.sources.load(self.DEBIAN)
+        os.utime(self.folder / "debian.json", (midnight, midnight))
+        self.answers[fixes.DEBIAN], self.time = today, midnight + 8 * 3600
+        return self.new_sources()
+
     @staticmethod
     def alpine(fixed):
         return json.dumps({"packages": [{"pkg": {"name": "openssl", "secfixes": fixed}}]}).encode()
@@ -552,6 +565,20 @@ class Security(unittest.TestCase):
 
     def test_the_kernel_does_not_run_in_a_container(self):
         self.assertEqual(self.ids(self.DEBIAN, self.DEBIAN, self.update("deb", "linux", "6.12.1-1", "6.12.9-1")), [])
+
+    def test_a_build_from_the_future(self):
+        """Its time is wrong. No list can be newer than that, so without a limit we would read all lists again and again."""
+        self.time = 1_800_000_000
+        for built in ("2026-12-16T00:56:14Z", "2099-01-01T00:00:00Z", "2026-12-16T00:56:14Z"):
+            self.sources.know_all_until(built)
+            self.assertEqual(self.sources.after, 1_797_382_574 if not self.asked else self.time - fixes.FRESH)
+            self.asked.append(built)
+
+    def test_a_build_without_a_time(self):
+        """Debian and distroless write none. So we do not know if our list is newer, and use one that is at most an hour old."""
+        self.time = 1_800_000_000
+        self.sources.know_all_until(None)
+        self.assertEqual(self.sources.after, self.time - fixes.FRESH)
 
     def test_going_back_is_never_a_fix(self):
         self.assertEqual(self.ids(self.DEBIAN, self.DEBIAN, self.update(
@@ -640,6 +667,26 @@ class Security(unittest.TestCase):
         self.assertEqual(self.ids(self.DEBIAN, self.DEBIAN, both([bad, good], [better])), [])  # one of the old ones had the fixes already
         self.assertEqual(self.ids(self.DEBIAN, self.DEBIAN, both(["3.5.8-1"], [bad, good])), [])  # one of the new ones has no fix
         self.assertEqual(len(self.ids(self.DEBIAN, self.DEBIAN, both([bad, good], [good]))), 0)  # only the bad one went away
+        # If we cannot prove a fix, but there can be one, we must say so.
+        for old, new, unsure in (([bad], [good], False), ([bad, good], [better], True), ([bad, good], [good], True), (["3.4.1-1", bad], ["3.4.1-2", good], True),
+                                 ([good], [better], False), ([good, "3.5.10-2"], ["3.5.10-3", better], False), ([bad], [bad, good], False),
+                                 # Red Hat builds nss and nspr from one source. So nss is always there as 3.124 and as 4.39.
+                                 (["3.4.1-1", better], ["3.4.1-2", "3.5.12-1"], False)):
+            self.ids(self.DEBIAN, self.DEBIAN, both(old, new))
+            self.assertEqual(self.sources.unsure, unsure, (old, new))
+        proven = self.update("deb", "openssl", bad, good)  # another package with this name already proves the same fixes
+        self.assertEqual(len(self.ids(self.DEBIAN, self.DEBIAN, proven + both(["3.4.1-1", bad], ["3.4.1-2", good]))), 3)
+        self.assertFalse(self.sources.unsure)
+        self.ids(self.DEBIAN, self.DEBIAN, self.update("deb", "bash", "5.1", "5.2"))
+        self.assertFalse(self.sources.unsure)  # it belongs only to the last question
+
+    def test_a_stranger_names_one_package_in_very_many_versions(self):
+        """On our website, everybody can ask about his own image. One question must not hold up all others."""
+        many = [{"type": "deb", "name": "openssl", "kind": "updated", "old": [f"0.{n}-1" for n in range(3000)], "new": [f"0.{n}-2" for n in range(3000)]}]
+        with mock.patch.object(fixes.versions, "compare", wraps=versions.compare) as compare:
+            self.ids(self.DEBIAN, self.DEBIAN, many)
+        self.assertLess(compare.call_count, 5 * 3000)
+        self.assertFalse(self.sources.unsure)
 
     def test_a_system_that_never_had_the_problem(self):
         systems = [{"name": "alpine", "version": v, "code": ""} for v in ("3.24", "3.25")]
@@ -724,10 +771,16 @@ class Check(unittest.TestCase):
         self.server.tags["1.0"] = self.new
         self.addCleanup(setattr, inside.Registry.__init__, "__defaults__", inside.Registry.__init__.__defaults__)
         inside.Registry.__init__.__defaults__ = (self.server,)
-        security = Security("test_debian")
-        security.setUp()
-        self.addCleanup(security.doCleanups)
-        self.sources = security.sources
+        self.security = Security("test_debian")
+        self.security.setUp()
+        self.addCleanup(self.security.doCleanups)
+        self.sources = self.security.sources
+
+    def test_a_saved_list_from_before_the_newest_build(self):
+        """Otherwise we would say that the update brings no fix, for up to 12 hours."""
+        self.sources = self.security.with_an_older_list()
+        self.assertEqual([self.check(self.old)["story"]["marks"] for _ in range(2)], [["security"]] * 2)
+        self.assertEqual(self.security.asked.count(fixes.DEBIAN), 2)  # and not once for every image
 
     def test_an_old_copy(self):
         result = check.check(IMAGE, self.old, self.sources, "linux/amd64")
@@ -851,12 +904,16 @@ class Check(unittest.TestCase):
         self.assertNotIn("left out", self.run_main(f"shop:1.0@{self.new}\n")[1])
 
     def run_main(self, text, *arguments):
-        screen = io.StringIO()
+        screen, self.errors = io.StringIO(), io.StringIO()
         self.addCleanup(setattr, check.sys, "stdin", check.sys.stdin)
         self.addCleanup(setattr, fixes, "Fixes", fixes.Fixes)
         check.sys.stdin, fixes.Fixes = io.StringIO(text), lambda folder: self.sources
-        with contextlib.redirect_stdout(screen):
-            code = check.main(list(arguments))
+        with contextlib.redirect_stdout(screen), contextlib.redirect_stderr(self.errors):
+            try:
+                code = check.main(list(arguments))
+            except SystemExit as stop:  # Python then shows the words as an error and ends with 1
+                code = 1
+                print(stop.code, file=self.errors)
         return code, screen.getvalue()
 
     def test_a_whole_cluster(self):
@@ -876,14 +933,104 @@ class Check(unittest.TestCase):
                       "For 1 of the 2 old ones, more fixes can be missing than we see.\n1 image could not be checked.\n"
                       "Left out, because the pods name only a digest and no version: shop.\n", screen)
         self.assertNotIn("loaded-by-hand", screen)
-        for name, image, digest, expected in (("secret", "shop:secret", secret, 1), ("gone", "shop:2.0", self.old, 0), ("newest", "shop:1.0", self.new, 0)):
+        self.assertTrue(screen.endswith("For ARM servers, add --platform linux/arm64.\n"))
+        self.assertNotIn("For ARM servers", self.run_main(pods, "--platform", "linux/amd64")[1])
+        for name, image, digest, expected in (("secret", "shop:secret", secret, 1), ("gone", "shop:2.0", self.old, 1), ("newest", "shop:1.0", self.new, 0)):
             with self.subTest(name=name):  # old, but nobody can look inside. Not checked at all. Newest
                 self.assertEqual(self.run_main(json.dumps({"items": [pod(name, image, f"shop@{digest}")]}), "--fail")[0], expected)
+        some = json.dumps({"items": [pod("gone", "shop:2.0", f"shop@{self.old}"), pod("newest", "shop:1.0", f"shop@{self.new}")]})
+        self.assertEqual(self.run_main(some, "--fail")[0], 0)  # one could not be checked, but the other one could
         code, screen = self.run_main(pods, "--fail", "--json")
         self.assertEqual(code, 1)
         self.assertEqual({r["used_by"][0]: (r["state"], r["complete"]) for r in json.loads(screen)}, {
             "default/old": ("old", True), "default/newest": ("newest", True), "default/gone": ("unknown", False),
             "default/secret": ("old", False)})
+
+    def test_nothing_was_checked(self):
+        """On a worker of K3s, "kubectl" has no key. It wrote an error, and we said "0 old, 0 fixes missing"."""
+        digest = "sha256:" + "1" * 64
+        deployment = {"metadata": {"name": "web"}, "spec": {"template": {"spec": {"containers": [{"name": "a", "image": "shop:1.0"}]}}}, "status": {}}
+        starting = {"metadata": {"name": "web"}, "spec": {"containers": [{"name": "a", "image": "shop:1.0"}]}, "status": {"phase": "Pending"}}
+        pinned = {"metadata": {"name": "web"}, "spec": {"containers": [{"name": "a", "image": f"shop@{digest}"}]},
+                  "status": {"containerStatuses": [{"name": "a", "image": f"shop@{digest}", "imageID": f"shop@{digest}"}]}}
+        for text, words in (("", "Nothing arrived"), ("\n", "Nothing arrived"), ("\ufeff\r\n", "Nothing arrived"),
+                            (json.dumps({"items": [pinned]})[:-9], "This is not one complete list of pods"),
+                            (json.dumps({"items": [pinned]}) * 2, "This is not one complete list of pods"),
+                            (json.dumps({"items": []}), "we found no image with both a version name and a digest"), (json.dumps({"items": [deployment]}), "we found no image with both a version name and a digest"),
+                            (json.dumps({"items": [starting]}), "we found no image with both a version name and a digest"), (json.dumps({"items": [pinned]}), "we found no image with both a version name and a digest"),
+                            ("made-here:1.0@<none>\n", "we found no image with both a version name and a digest"), (f"<none>:<none>@{digest}\n", "we found no image with both a version name and a digest")):
+            for arguments in ((), ("--fail",), ("--json",)):
+                with self.subTest(text=text[:60], arguments=arguments):
+                    code, screen = self.run_main(text, *arguments)
+                    self.assertEqual(code, 1)
+                    self.assertIn(words, self.errors.getvalue())
+                    self.assertIn("nothing was checked", self.errors.getvalue().lower())
+                    self.assertNotIn("0 old", screen)
+        self.assertIn("name only a digest and no version: shop.", self.run_main(json.dumps({"items": [pinned]}))[1])
+        self.assertNotIn("kubectl", self.errors.getvalue())
+        self.run_main(json.dumps({"items": [deployment]}))
+        self.assertIn('Send the answer of "kubectl get pods -A -o json".', self.errors.getvalue())
+
+    def test_nothing_is_left_out_without_a_word(self):
+        """Images that somebody built or loaded by hand have no digest from a registry. They vanished, and the sum said "0 old"."""
+        digest, by_hand = self.new, "sha256:" + "5" * 64
+        def pod(name, image, image_id):
+            return {"metadata": {"name": name}, "spec": {"containers": [{"name": "a", "image": image}]},
+                    "status": {"containerStatuses": [{"name": "a", "image": image, "imageID": image_id}]} if image_id is not None else {}}
+        pods = json.dumps({"items": [pod("good", "shop:1.0", f"shop@{digest}"), pod("by-hand", "my/own:1.0", by_hand),
+                                     pod("pulls-now", "slow:2.0", ""), pod("waits", "late:3.0", None)]})
+        # A pod of the same version can wait, or it was thrown out. We checked this version in the other pod, so nothing is missing.
+        self.server.tags["latest"] = digest
+        more = [pod("waits-too", "shop:1.0", None), pod("pulls-too", "shop:1.0", ""), pod("good-2", "shop", f"shop@{digest}"), pod("waits-3", "shop", None)]
+        names = check.read_pods({"items": json.loads(pods)["items"] + more})[2]
+        self.assertEqual(names, {"late:3.0", "my/own:1.0", "slow:2.0"})
+        # But if it waits for another content than the one that we checked, we must name it.
+        for waits in (pod("waits", f"shop:1.0@{self.old}", None), pod("pulls", f"shop:1.0@{self.old}", ""),
+                      {**pod("runs", "shop:1.0", ""), "status": {"containerStatuses": [{"name": "a", "imageID": "", "state": {"running": {}}}]}}):
+            self.assertEqual(check.read_pods({"items": [pod("good", "shop:1.0", f"shop@{digest}"), waits]})[2], {"shop:1.0"})
+        for text, names in ((pods, "late:3.0, my/own:1.0, slow:2.0"), (f"shop:1.0@{digest}\nmy/own:1.0@<none>\n<none>:<none>@<none>\n", "my/own:1.0")):
+            words = f"Left out, because they have no digest from a registry: {names}. They were built or loaded by hand, or they have not started.\n"
+            code, screen = self.run_main(text, "--fail")
+            self.assertEqual((code, self.errors.getvalue()), (0, ""))
+            self.assertIn("1 image checked for linux/amd64. 0 old", screen)
+            self.assertIn(words, screen)
+            code, screen = self.run_main(text, "--fail", "--json")  # other programs read only the JSON, so people must see it in the log
+            self.assertEqual([r["image"] for r in json.loads(screen)], ["shop:1.0"])
+            self.assertIn(words, self.errors.getvalue())
+            self.assertNotIn("ARM", self.errors.getvalue())
+
+    def test_two_versions_that_both_change(self):
+        """Ubuntu 26.04 has two packages with the name coreutils. If both change, we cannot tell which one became which."""
+        bad, good = ([deb("openssl", v), deb("openssl", w)] for v, w in (("3.4.1-1", "3.5.9-1~deb13u1"), ("3.4.1-2", "3.5.10-1~deb13u1")))
+        old, self.server.tags["1.0"] = self.server.build(bad), self.server.build(good)
+        result = self.check(old)
+        self.assertEqual((result["fixes"], result["complete"], result["story"]["marks"]), ([], False, ["packages", "unknown"]))
+        self.assertIn("One of them is inside in several versions, so we cannot tell if it brought a security fix.", result["story"]["headline"])
+        self.assertNotIn("None of the updates", result["story"]["headline"])
+        code, screen = self.run_main(f"shop:1.0@{old}\n", "--fail")
+        self.assertEqual(code, 1)
+        self.assertIn("We do not know which security fixes are missing.", screen)
+        # The next image must not inherit this.
+        only_itself, self.server.tags["1.0"] = (self.server.build([f"pkg:generic/shop@{version}"]) for version in ("1.0", "1.1"))
+        with mock.patch.object(explain, "story", wraps=explain.story) as story:
+            self.check(only_itself)
+        self.assertEqual((story.call_args[0][0]["partial"], story.call_args[0][0]["unsure"]), (True, False))
+
+    def test_nobody_answers(self):
+        """Without the internet, "0 old" would be wrong, too."""
+        code, screen = self.run_main(f"shop:2.0@{self.old}\nshop:3.0@{self.old}\n")
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing was checked, so we do not know if a copy is old.\n2 images could not be checked.\n", screen)
+        self.assertNotIn("0 old", screen)
+        self.assertEqual(self.run_main(f"shop:2.0@{self.old}\n", "--fail", "--json")[0], 1)
+
+    def test_from_another_folder(self):
+        """This is how people use it: as a program of its own, and not in our folder."""
+        with tempfile.TemporaryDirectory() as folder:
+            done = subprocess.run([sys.executable, pathlib.Path(check.__file__).resolve(), "--fail"], cwd=folder, input=b"", capture_output=True)
+        self.assertEqual((done.returncode, done.stdout), (1, b""))
+        self.assertIn(b"Nothing arrived", done.stderr)
+        self.assertNotIn(b"Traceback", done.stderr)
 
     def test_pods(self):
         digest = "sha256:" + "1" * 64
@@ -897,12 +1044,12 @@ class Check(unittest.TestCase):
                                {"name": "starting", "image": "x", "imageID": ""}]}} for n in (1, 2)]}
         self.assertEqual(check.read_pods(pods), ({
             ("docker.io/library/nginx:latest", digest): ["shop/web-1", "shop/web-2"],
-            ("quay.io/x/db:2", digest): ["shop/web-1", "shop/web-2"]}, set()))
+            ("quay.io/x/db:2", digest): ["shop/web-1", "shop/web-2"]}, set(), {"x"}))
 
     def test_names(self):
         digest = "sha256:" + "1" * 64
-        self.assertEqual(check.read_names([f"postgres:16.16@{digest}", "", "<none>:<none>@<none>"]),
-                         {("docker.io/library/postgres:16.16", digest): []})
+        self.assertEqual(check.read_names([f"postgres:16.16@{digest}", "", "<none>:<none>@<none>", "my/own:1.0@<none>", f"x:<none>@{digest}"]),
+                         ({("docker.io/library/postgres:16.16", digest): []}, {"my/own:1.0"}))
         with self.assertRaises(SystemExit):
             check.read_names(["postgres:16.16"])
 

@@ -33,6 +33,7 @@ class Explanations:
     """All explained changes, newest first."""
 
     def __init__(self, changes=()):
+        self.damaged = []  # names of files that could not be read
         self.all = sorted(changes, key=lambda c: c["id"])
         self.all.sort(key=lambda c: c["noticed"], reverse=True)
         self.counted = [c for c in self.all if not only_others(c)]
@@ -122,7 +123,7 @@ class ExplanationStore:
             files[path] = (info.st_size, info.st_mtime_ns)
         if files == self.files:
             return
-        loaded = {}
+        loaded, damaged = {}, []
         for path, state in files.items():
             if self.files.get(path) == state and path in self.loaded:
                 loaded[path] = self.loaded[path]
@@ -134,9 +135,12 @@ class ExplanationStore:
                     raise ValueError(f"without {missing[0]}")
             except (OSError, ValueError, AttributeError) as err:
                 print(f"Skipped {path.name}: {err}", file=sys.stderr)  # one bad file must not stop the website
+                damaged.append(path.name)
                 continue
             loaded[path] = {**change, "id": path.stem}
-        self.explanations, self.files, self.loaded = Explanations(loaded.values()), files, loaded
+        explanations = Explanations(loaded.values())
+        explanations.damaged = sorted(damaged)
+        self.explanations, self.files, self.loaded = explanations, files, loaded
 
     def current(self):
         if time.monotonic() - self.checked > self.check_every and self.lock.acquire(blocking=False):

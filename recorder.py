@@ -12,6 +12,7 @@ for digests. It never downloads an image. It needs Python 3.9 or newer and no
 other packages.
 """
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -326,22 +327,28 @@ def main(argv=None):
         return run(args.data, args.images, args.delay)
     if args.command == "rebuild":
         return rebuild(args.data)
-    db = open_database(args.data)
+    if args.command == "show" and not args.image:
+        parser.error("show needs an image name")
+    with contextlib.closing(open_database(args.data)) as db:
+        # Git has the saved files, but not the database. Without this, a fresh copy would say "0 changes".
+        known = {started.replace(":", "") for started, in db.execute("SELECT started_at FROM runs")}
+        new = {path.stem for path in (args.data / "daily").glob("*.csv")} - known
+        if new:
+            sys.exit(f"{len(new)} of the saved recordings are not in the database. Run this first: python3 recorder.py rebuild")
+        if not known:
+            sys.exit("Nothing has been recorded yet. Run this first: python3 recorder.py run")
+        changes = list(find_changes(db)) if args.command == "changes" else []
+        rows = db.execute("SELECT checked_at, status, digest, error FROM checks WHERE image = ? ORDER BY run_id", (args.image,)).fetchall()
     if args.command == "changes":
-        changes = list(find_changes(db))
         for change in changes:
             print_change(change)
         print(f"{len(changes)} change(s) found so far")
         return 0
-    if not args.image:
-        parser.error("show needs an image name")
-    rows = db.execute("SELECT checked_at, status, digest, error FROM checks "
-                      "WHERE image = ? ORDER BY run_id", (args.image,)).fetchall()
     for checked_at, status, digest, error in rows:
         print(checked_at, status, digest or error or "")
     if not rows:
         print("This image has not been recorded.")
-    return 0
+    return 0 if rows else 1
 
 
 if __name__ == "__main__":

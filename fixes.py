@@ -15,6 +15,7 @@ import time
 import urllib.error
 from http.client import HTTPException
 
+import history
 import recorder
 import versions
 
@@ -32,6 +33,8 @@ UBUNTU_FIX = re.compile(rb"comment=\"(\S+) source package in \S+, is affected an
 REDHAT_FIX = re.compile(rb'comment="(\S+) is earlier than ([^" ]+)"')
 REDHAT_PROBLEM = re.compile(rb'<reference ref_id="(CVE-\d{4}-\d{4,})"')
 KEEP_HOURS = 12
+MOST_PAIRS = 5  # so many versions of one package are compared one by one. Real images have two or three
+FRESH = 3600  # seconds. A list that is not older than this is good enough for every build
 ASK_AGAIN = 600  # seconds after a list could not be read
 # The Linux kernel does not run inside a container. Images only carry its header files.
 NOT_IN_A_CONTAINER = {"linux", "linux-libc-dev", "linux-headers", "kernel-headers"}
@@ -48,6 +51,16 @@ class Fixes:
         self.folder, self.fetch, self.clock = folder, fetch or download, clock
         self.loaded, self.silent = {}, {}
         self.after = 0  # do not use a list from before this time. The newest fix can be as new as the change that we explain
+        self.unsure = False  # can the last answer of between() miss a fix, because a package is inside in several versions?
+
+    def know_all_until(self, built):
+        """A list from before this build does not know the fixes that the build brought. So use only a newer one from now on.
+
+        Some makers write no time, and a build can also say that it is from next year. Without a limit, strangers could make us
+        read the big lists for each of their questions.
+        """
+        when = history.parse_time(built).timestamp() if built else self.clock()
+        self.after = max(self.after, min(when, self.clock() - FRESH))
 
     def between(self, old_system, new_system, packages):
         """Return the problems that were fixed by these package changes, worst first.
@@ -55,21 +68,28 @@ class Fixes:
         packages: the "packages" of inside.compare(). None means that this system is not supported.
         "id" is None if the problem has no public number yet. Debian lists such problems, too.
         """
+        self.unsure = False
         try:
             new_list, old_list = self.load(new_system), self.load(old_system)
         except FileNotFoundError:  # nobody publishes such a list, for example for Red Hat 10
             return None
         if new_list is None or old_list is None:
             return None
-        attacked, found = self.attacked(), {}
+        attacked, found, perhaps = self.attacked(), {}, set()
         for change in packages:
             if change["type"] not in ("deb", "apk", "rpm") or change["kind"] != "updated" or (
                     change["name"] in NOT_IN_A_CONTAINER):
                 continue
             kind, order = change["type"], functools.cmp_to_key(functools.partial(versions.compare, change["type"]))
             gone, come = set(change["old"]) - set(change["new"]), set(change["new"]) - set(change["old"])
+            if not gone:
+                continue
             try:  # Several versions can be inside. Only the safest pair counts: the newest old one and the oldest new one.
-                old, new = max(gone, key=order), min(come, key=order)
+                old, new = max(gone if come else change["old"], key=order), min(come or change["new"], key=order)
+                # Which one became which? With equal numbers, the order tells it. Otherwise, take the longest step. So we do in the
+                # list of a stranger, too: with thousands of versions, one question would hold up all others for many minutes.
+                steps = (list(zip(sorted(gone, key=order), sorted(come, key=order))) if len(gone) == len(come) <= MOST_PAIRS else
+                         [(min(gone, key=order), max(change["new"], key=order))])
             except ValueError:
                 continue
             before = old_list.get(change["name"], {})
@@ -78,6 +98,8 @@ class Fixes:
                     fixed_in = fixed_in.partition(":")[2] or fixed_in
                 try:
                     if not (versions.compare(kind, old, fixed_in) < 0 <= versions.compare(kind, new, fixed_in)):
+                        if any(versions.compare(kind, a, fixed_in) < 0 <= versions.compare(kind, b, fixed_in) for a, b in steps):
+                            perhaps.add(problem)
                         continue
                     # The old system may have had the same fix under another version number.
                     if problem in before and versions.compare(kind, old, before[problem]) >= 0:
@@ -92,6 +114,7 @@ class Fixes:
                 found.setdefault((problem, old, new), {
                     "id": None if problem.startswith("TEMP-") else problem, "package": change["name"],
                     "fixed_in": fixed_in, "attacked": problem in attacked})
+        self.unsure = bool(perhaps - {problem for problem, _, _ in found})
         return sorted(found.values(), key=lambda f: (not f["attacked"], f["id"] is None, f["package"],
                                                      problem_order(f["id"] or "")))
 
@@ -143,8 +166,11 @@ class Fixes:
                 raise later
             try:
                 data = read()
-            except FileNotFoundError:  # nobody publishes this list
-                raise
+            except FileNotFoundError as err:  # nobody publishes this list
+                if when is None:
+                    raise
+                self.silent[name] = self.clock()
+                raise later from err  # but we could read it before, so it only has another address now
             except Exception as err:  # its source is down, it is incomplete, or somebody changed its format
                 self.silent[name] = self.clock()
                 raise later from err
@@ -244,5 +270,5 @@ def download(url):
         with recorder.with_retries(lambda: recorder.request(url)) as answer:
             return answer.read()
     except urllib.error.HTTPError as err:  # not an answer of a registry, so it must not look like one
-        kind = FileNotFoundError if err.code == 404 and url not in ATTACKED else OSError
+        kind = FileNotFoundError if err.code == 404 and url not in (*ATTACKED, DEBIAN) else OSError
         raise kind(f"{url} answered with error {err.code}") from err

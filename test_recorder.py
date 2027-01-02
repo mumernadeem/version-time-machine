@@ -163,6 +163,25 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(changes, [(A, B)])
         self.assertEqual(self.changes(), changes)
 
+    def test_a_copy_of_our_folder_without_the_database(self):
+        """Git does not have the database, only the files. So "0 changes" would be wrong there."""
+        data, out = self.folder / "data", io.StringIO()
+        ask = lambda *what: recorder.main([*what, "--data", str(data)])
+        with self.assertRaisesRegex(SystemExit, "Nothing has been recorded yet"):
+            ask("changes")
+        self.three_runs()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual((ask("changes"), ask("show", f"{self.host}/app:1.0.0")), (0, 0))
+            self.assertEqual(ask("show", "docker.io/library/x:1"), 1)
+        self.assertIn("1 change(s) found so far", out.getvalue())
+        (data / "history.db").unlink()
+        for what in (("changes",), ("show", f"{self.host}/app:1.0.0")):
+            with self.assertRaisesRegex(SystemExit, "3 of the saved recordings are not in the database. Run this first: python3 recorder.py rebuild"):
+                ask(*what)
+        self.rebuild()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ask("changes"), 0)
+
     def test_rebuild_keeps_the_old_database(self):
         self.three_runs()
         self.assertIn("6 checks", self.rebuild())

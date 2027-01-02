@@ -12,6 +12,7 @@ import re
 import sys
 from datetime import date
 
+import describe
 import explain
 import explanations
 from first_seen import SITE
@@ -50,7 +51,7 @@ def numbers(changes):
             "archive": sum(c["source"] == "docker-archive" for c in changes)}
 
 
-def write(month, changes, notes="", left_out=0):
+def write(month, changes, notes="", left_out=0, own="", waiting=""):
     n = numbers(changes)
     name = f"{date.fromisoformat(month + '-01'):%B %Y}"
     fixed = [v for v in n["versions"].values() if v["problems"]]
@@ -110,7 +111,8 @@ def write(month, changes, notes="", left_out=0):
               "- We left out the Linux kernel. Some images contain its header files, but a container does not run it.",
               (f"- {n['archive']} of the changes come from [Docker's public archive](https://github.com/docker-library/repo-info)"
                + (". The others come from our own recordings." if n["archive"] < len(changes) else ".")) if n["archive"] else
-              "- All changes come from our own recordings.", "",
+              "- All changes come from our own recordings.",
+              *([f"- {own}"] if own else []), *([f"- {waiting}"] if waiting else []), "",
               "## What this does not say", "",
               "- A fixed problem in a package does not prove that anybody could attack your program through it.",
               "- A running container does not change by itself. Only the next download gets the new content.",
@@ -145,7 +147,15 @@ def main(argv=None):
     changes = [c for c in everything if not explanations.only_others(c)]
     if not changes:
         sys.exit(f"There are no explained changes in {args.month}.")
-    text = write(args.month, changes, notes.read_text(encoding="utf-8") if notes.exists() else "", len(everything) - len(changes))
+    days = sorted({date.fromisoformat(path.name[:10]) for path in (args.data / "daily").glob(f"{args.month}-*.csv")})
+    own = (f"Our own recordings of this month are from {days[0].day} {days[0]:%B} to {days[-1].day} {days[-1]:%B %Y}. Days without one: "
+           f"{(days[-1] - days[0]).days + 1 - len(days)}." if days else "")
+    open_ones = sum(c["noticed"].startswith(args.month) and (c["image"], c["noticed"]) not in found.saved for c in describe.recorded_changes(args.data))
+    waiting = (f"{explain.many(open_ones, 'more change')} of this month {'is' if open_ones == 1 else 'are'} not in this report, because nobody "
+               "has looked inside yet." if open_ones else "")
+    if waiting:
+        print(waiting, file=sys.stderr)
+    text = write(args.month, changes, notes.read_text(encoding="utf-8") if notes.exists() else "", len(everything) - len(changes), own, waiting)
     sys.stdout.buffer.write(text.encode("utf-8"))
     return 0
 

@@ -191,7 +191,7 @@ def inside_list(changes):
                  day=show_day(c["noticed"]), headline=c["headline"], parts=fill(
                      '<p class="parts">{parts}</p>', parts=join(fill(
                          '<span>{name}{count}</span> ', name=g["name"], count=fill(" <b>{n}</b>", n=g["fixes"]) if g["fixes"] else "")
-                         for g in c.get("groups", [])[:6])) if c.get("groups") else "") for c in changes]
+                         for g in (c.get("groups") or [])[:6])) if c.get("groups") else "") for c in changes]
     return fill('<ul class="changes inside">{rows}</ul>', rows=join(rows))
 
 
@@ -273,9 +273,21 @@ class Site:
         return join([many(len(h.recordings), "recording"), " since ", show_day(h.recordings[0]), ". Newest: ",
                      show_time(h.recordings[-1]), f". Days without a recording: {gaps}."])
 
+    def newest_checks(self):
+        """The results of the newest recording."""
+        checks = {"found": 0, "missing": 0, "error": 0}
+        for image in self.history.images.values():
+            if image.watched:  # it was part of the newest recording
+                checks[image.status if image.last_answer == image.last_checked else "error"] += 1
+        return checks
+
     def late_notice(self):
         if not self.history.is_late(self.now):
-            return Safe("")
+            checks = self.newest_checks()
+            if checks["error"] <= 0.05 * sum(checks.values()):  # the same limit as in recorder.py and in the alarm
+                return Safe("")
+            return fill('<p class="notice" role="status">In the newest recording, {failed} of {all} failed. '
+                        'We do not know if these versions changed.</p>', failed=f"{checks['error']:,}", all=many(sum(checks.values()), "check"))
         return fill('<p class="notice" role="status">No new recording since {time}. '
                     'Anything after that is not known here.</p>', time=show_time(self.history.recordings[-1]))
 
@@ -336,20 +348,25 @@ them changes the digest.</li>
         """The start of the front page: what the changes of one month brought."""
         n = self.explained.numbers(month)
         name = f"{date.fromisoformat(month + '-01'):%B %Y}"
+        hidden = sum(not sees_all([c]) for c in self.explained.counted if c["noticed"].startswith(month))
+        waiting = sum(c["noticed"].startswith(month) and bool(c["new_digest"] and c["last_digest"]) and c["new_digest"] != c["last_digest"]
+                      and (c["image"], c["noticed"]) not in self.explained.saved for c in self.history.changes)
+        gaps = [f"In {hidden:,} of these changes, we cannot see every security fix."] * bool(hidden) + [
+            f"We have not looked into {many(waiting, 'more change')} yet."] * bool(waiting)
         facts = [(n["changes"], "changes without a new version number"), (n["with_fixes"], "of them brought security fixes"),
                  (n["problems"], "known security problems that these updates are listed as fixing"),
                  (n["systems"], "moved to another release of the system, as far as the lists show")]
         return fill("""<section><h2>What we found inside, {month}</h2>
 <dl class="numbers">{facts}</dl>
-<p>We found them in {versions} on our list. We count only what is new for Linux on normal Intel and AMD computers. The makers of official images promise such rebuilds, and most are good news. But <strong>a copy from before the change stays old</strong>, and it shows the same version number. Kubernetes and Docker <a href="{policy}">do not download it again</a> by themselves.</p>
+<p>We found them in {versions} on our list. {gaps}We count only what is new for Linux on normal Intel and AMD computers. The makers of official images promise such rebuilds, and most are good news. But <strong>a copy from before the change stays old</strong>, and it shows the same version number. Kubernetes and Docker <a href="{policy}">do not download it again</a> by themselves.</p>
 {list}
 <p><a href="/changes">See every change</a></p></section>
 <section><h2>Check your own copies</h2>
 <p>Search for a version together with its digest, such as <code>postgres:16.16@sha256:…</code>. Or check everything that
-runs in your cluster with <a href="{source}/blob/main/check.py">check.py</a> from our repository. It only reads. On ARM
-servers, add <code class="whole">--platform linux/arm64</code>.</p>
-<pre tabindex="0">git clone --depth 1 {source} &amp;&amp; cd version-time-machine
-kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, versions=many(n["versions"], "version"),
+runs in your cluster with <a href="{source}/blob/main/check.py">check.py</a> from our repository. Run it where
+<code>kubectl</code> works. It only reads. On ARM servers, add <code class="whole">--platform linux/arm64</code>.</p>
+<pre tabindex="0">git clone --depth 1 {source}
+kubectl get pods -A -o json | python3 version-time-machine/check.py</pre></section>""", month=name, versions=many(n["versions"], "version"), gaps=" ".join(gaps + [""]),
                     facts=join(fill("<div><dt>{text}</dt><dd>{number}</dd></div>", number=f"{number:,}", text=text)
                                for number, text in facts), policy=PULL_POLICY, source=SOURCE,
                     list=inside_list(listed))
@@ -450,7 +467,7 @@ kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, v
                 return Safe("")
             return fill('<section class="copy"><h2>Your copy</h2><p class="verdict">It was the newest content on {day}.</p>'
                         '<p>{digest} We no longer check this version. So there can be newer content now.</p></section>',
-                        day=show_day(image.last_answer), digest=show_digest(digest, long=True))
+                        day=show_day(image.last_found or image.last_answer), digest=show_digest(digest, long=True))
         only_linux = fill(' We looked only at Linux on normal Intel and AMD computers. {more}For others, use '
                           '<a href="{source}/blob/main/check.py">check.py</a> with <code class="whole">--platform</code>.', source=SOURCE,
                           more="Other computers can have newer content, and then the digest changes, too. " if state == "newest" else "")
@@ -460,6 +477,7 @@ kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, v
                         note="" if digest in [p["digest"] for p in image.periods if p["digest"]][-1:] else only_linux)
         problems = count_problems(missing_fixes(missed))
         text = (f"It is old. Its packages lack fixes for {problems}." if problems else
+                f"It is old. On {show_day(looked_at(missed))}, we knew of no security fix that it misses." if complete and looked_at(missed) else
                 "It is old, but we know of no security fix that it misses." if complete else
                 "It is old. We do not know which security fixes it misses." if missed else
                 "There is newer content, but we have not looked inside all of it yet.")
@@ -499,6 +517,7 @@ kubectl get pods -A -o json | python3 check.py</pre></section>""", month=name, v
                 "<h1>{number} between these two contents of {name}</h1><p class=\"verdict\">{text}</p>{list}",
                 number=many(len(changes), "change"), name=short_name(changes[0]["image"]), list=inside_list(changes),
                 text=(f"Together they contain fixes for {problems}." if problems else
+                      f"On {show_day(looked_at(changes))}, we knew of no security fix in them." if looked_at(changes) else
                       "We know of no security fix in them.") + ("" if sees_all(changes) else " There can be more than we see.")), self)
         if answer["state"] == "done":
             return self.inside_page({**answer["result"], "id": ""})
@@ -550,13 +569,15 @@ nobody can know that for your program.</p></section>""", fields=fields,
         repository, record = self.find_seen(name)
         if not repository or not record:
             return as_json({"error": record or "We do not watch this image yet."}, "404 Not Found" if repository else "400 Bad Request")
-        return as_json({"image": repository, **record})
+        return as_json({"image": repository, "last_checked": self.clock_checks().get(repository), **record})
 
     def seen(self, name):
         """A page for people: when did we first see each version?"""
         repository, record = self.find_seen(name)
         if not repository or not record:
             return self.not_found("We do not watch this image", name)
+        last = self.clock_checks().get(repository)
+        late = not last or self.now - parse_time(last) > timedelta(hours=3)  # the same limit as in the alarm
         newest = sorted(record["seen"].items(), key=lambda item: item[1]["time"], reverse=True)
         replaced = join(fill('<li><strong>{version}</strong> {time}: {old} <span aria-label="became">→</span> {new}</li>', version=version,
                              time=show_time(new[1]), old=show_digest(old[0]), new=show_digest(new[0]))
@@ -570,13 +591,18 @@ nobody can know that for your program.</p></section>""", fields=fields,
         table = fill("<table><thead><tr><th>Version</th><th>First seen</th><th>Still not there</th><th>Content</th></tr></thead>"
                      "<tbody>{rows}</tbody></table>{more}", rows=rows, more=fill(
                          "<p>These are the newest 200 of {all}. The JSON has all of them.</p>", all=f"{len(newest):,}")
-                     if len(newest) > 200 else "") if rows else Safe("<p>No new version has appeared since then.</p>")
-        return page(f"When did {repository} appear?", fill("""<h1>When did each version of {name} appear?</h1>
+                     if len(newest) > 200 else "") if rows else Safe("<p>No new version had appeared when we last looked.</p>")
+        return page(f"When did {repository} appear?", fill("""<h1>When did each version of {name} appear?</h1>{late}
 <p class="lead">We look about once an hour since {since}. {number} versions already existed on that day, so we only know that they are
-at least that old.</p>
+at least that old.{last}</p>
 <p>These are our own times. The real time is between “Still not there” and “First seen”. Nobody can change them in secret,
 because <a href="{source}/commits/main/data/seen/{name}.json">every change is public</a>.</p>
-{table}{replaced}<p><a href="/api/v1/seen/{name}">The same data as JSON</a></p>""", name=repository, since=show_time(record["watched_since"]),
+{table}{replaced}<p><a href="/api/v1/seen/{name}">The same data as JSON</a></p>""", name=repository,
+                    last=fill(" Our last look was on {time}.", time=show_time(last)) if last else "",
+                    late=fill('\n<p class="notice" role="status">{text} Newer versions are not known here.</p>', text=fill(
+                        "We could not look at this image since {time}.", time=show_time(last)) if last else
+                        "We do not look at this image any more." if self.clock_checks() else
+                        "We cannot see when we last looked at this image.") if late else "", since=show_time(record["watched_since"]),
                     number=f"{len(record['known_at_start']):,}", source=SOURCE, table=table, replaced=fill(
                         '<h2>Content that was replaced</h2><ul class="changes">{rows}</ul>', rows=replaced) if replaced else ""), self)
 
@@ -585,7 +611,10 @@ because <a href="{source}/commits/main/data/seen/{name}.json">every change is pu
         line = json.dumps({"extends": ["config:recommended", f"github>{SOURCE.partition('github.com/')[2]}//renovate/first-seen"]}, indent=2)
         link = json.dumps({"packageRules": [{"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"], "changelogUrl":
                           first_seen.COMPARE.replace(first_seen.SITE, self.url)}]}, indent=2)
-        watched = join(fill('<li><a href="/seen/{name}">{name}</a></li>', name=name) for name in sorted(self.clock_checks()))
+        # We do not say that such an image left the rule. If nobody runs first_seen.py, the rule stays as it is.
+        first_day = (self.today - timedelta(days=first_seen.LEAVE_DAYS)).isoformat()
+        watched = join(fill('<li><a href="/seen/{name}">{name}</a>{late}</li>', name=name, late="" if last > first_day else
+                            f" (we could not look at it since {show_day(last)})") for name, last in sorted(self.clock_checks().items()))
         return page("For Renovate", fill("""<h1>Give your update robot the two facts it is missing</h1>
 <p class="lead">When only the content of a version changes, the pull request of Renovate does not say why. And for many images
 outside Docker Hub, Renovate cannot wait some days before it trusts a new version, because their registries do not say when a
@@ -632,7 +661,7 @@ close its open pull requests for them.</li></ul>
                                    all=", ".join(g["packages"])) if len(g["packages"]) > 1 else "",
                          old=fill("<code>{v}</code>", v=g["old"]) if g["old"] else "not there",
                          new=fill("<code>{v}</code>", v=g["new"]) if g["new"] else "removed", fixes=g["fixes"] or "")
-                    for g in c.get("groups", []))
+                    for g in c.get("groups") or [])
         problems = {}
         for fix in c.get("fixes") or []:
             problems.setdefault(fix["package"], []).append(fix)
@@ -842,7 +871,9 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
              "Use limit (1 to 500) and offset for more."),
             ("Does my copy miss security fixes?", self.check_example(),
              "Give the version and the digest of your copy. The state is newest, old or unknown. It is also unknown if we no longer "
-             "check this version. last_answer is the time when we last saw the newest content. If complete is false, there can "
+             "check this version. last_answer is the time when we last saw the newest content. "
+             "If status is missing, this version does not exist any more. looked_at is the time when we looked up the security fixes of the "
+             "missed changes. Problems that became known later are not in the answer. If complete is false, there can "
              "be more security fixes than we see, for example because the program itself has another version. If the state is old "
              "without missed changes, there is newer content that we have not looked into yet. The answer is for Linux on normal "
              "Intel and AMD computers. For other computers, use check.py with --platform."),
@@ -851,9 +882,10 @@ A change alone does not mean an attack. Most changes are normal rebuilds.</conte
              "security, packages, nothing and unknown. The answer is for Linux on normal Intel and AMD computers. So the mark nothing "
              "can also mean that only Windows or other processor types, such as ARM, got new content. No mark proves that the program is the same: \"packages\" can also be a new "
              "version of the program itself, and we do not see a change in a file that is in no package list."),
-            ("When did a version appear?", self.seen_example(), "The time when we first saw each version of an image."),
+            ("When did a version appear?", self.seen_example(), "The time when we first saw each version of an image. last_checked is "
+             "the time of our last look. Newer versions are not in the answer."),
             ("Is the recording healthy?", "/api/v1/status",
-             "Shows the newest recording, the missing days and files that could not be read.")]
+             "Shows the newest recording and the results of its checks, the missing days, and saved files that could not be read.")]
         body = fill("""<h1>Use the data in your own programs</h1>
 <p>The API is free, read-only and needs no key. Answers are JSON. All times are UTC. New data arrives twice a day, and the
 times of new versions about once an hour. So asking more than once an hour gives you nothing new.</p>
@@ -938,8 +970,8 @@ publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and l
             return as_json({"error": "Use image=postgres:16.16 and digest=sha256:... with a version from our list."},
                            "400 Bad Request" if image or not name else "404 Not Found")
         state, missed, complete = self.about_copy(image, digest)
-        return as_json({"image": image.name, "digest": digest, "platform": "linux/amd64", "last_answer": image.last_answer,
-                        "state": state, "complete": complete,
+        return as_json({"image": image.name, "digest": digest, "platform": "linux/amd64", "status": image.status,
+                        "last_answer": image.last_found, "state": state, "complete": complete, "looked_at": looked_at(missed),
                         "missing_fixes": missing_fixes(missed), "missed_changes": [
                             {key: c[key] for key in ("id", "noticed", "level", "headline")} for c in missed]})
 
@@ -956,8 +988,9 @@ publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and l
         return as_json({
             "recordings": len(h.recordings), "first_recording": h.recordings[0] if h.recordings else None,
             "last_recording": h.recordings[-1] if h.recordings else None, "late": h.is_late(self.now),
+            "last_recording_checks": self.newest_checks(),
             "images": len(h.images), "images_changed": sum(i.changed for i in h.images.values()),
-            "changes": len(h.changes), "missing_days": h.missing_days(self.today), "damaged_files": h.damaged})
+            "changes": len(h.changes), "missing_days": h.missing_days(self.today), "damaged_files": h.damaged + self.explained.damaged})
 
     def health(self, query):
         good = bool(self.history.recordings)
@@ -966,23 +999,21 @@ publish them again: <a href="{source}/blob/main/data/LICENSE">all licences and l
     def metrics(self, query):
         """Numbers for Prometheus: is the collection healthy, and is the website?"""
         h = self.history
-        checks = {"found": 0, "missing": 0, "error": 0}
-        for image in h.images.values():
-            if image.watched:  # it was part of the newest recording
-                checks[image.status if image.last_answer == image.last_checked else "error"] += 1
         numbers = [
             ("vtm_recordings", "gauge", "Recordings that were loaded.", {"": len(h.recordings)}),
             ("vtm_last_recording_timestamp_seconds", "gauge", "Start of the newest recording. 0 means none.",
              {"": int(parse_time(h.recordings[-1]).timestamp()) if h.recordings else 0}),
             ("vtm_last_recording_checks", "gauge", "Results of the newest recording.",
-             {f'{{result="{result}"}}': number for result, number in checks.items()}),
+             {f'{{result="{result}"}}': number for result, number in self.newest_checks().items()}),
             ("vtm_changes", "gauge", "Changes in the whole history.", {"": len(h.changes)}),
             ("vtm_missing_days", "gauge", "Days without any usable recording.", {"": len(h.missing_days(self.today))}),
             ("vtm_explained_changes", "gauge", "Changes that we looked into.", {"": len(self.explained.all)}),
             ("vtm_clock_images", "gauge", "Images whose new versions we write down.", {"": len(self.clock_checks())}),
             ("vtm_clock_last_check_timestamp_seconds", "gauge", "Newest check for new versions. 0 means none.",
              {"": max((int(parse_time(t).timestamp()) for t in self.clock_checks().values()), default=0)}),
-            ("vtm_damaged_files", "gauge", "Recordings that could not be read.", {"": len(h.damaged)})]
+            ("vtm_clock_oldest_check_timestamp_seconds", "gauge", "Last check of the image that waits longest. 0 means none.",
+             {"": min((int(parse_time(t).timestamp()) for t in self.clock_checks().values()), default=0)}),
+            ("vtm_damaged_files", "gauge", "Saved files that could not be read.", {"": len(h.damaged) + len(self.explained.damaged)})]
         return "200 OK", "text/plain; version=0.0.4; charset=utf-8", write_metrics(numbers + self.visits.numbers())
 
     # ----- choosing the page -----
@@ -1045,16 +1076,21 @@ def write_metrics(numbers):
     return ("\n".join(lines) + "\n").encode()
 
 
+def looked_at(changes):
+    """When did we look up the security fixes of these changes? The oldest time counts, because we do not look again."""
+    return min((c["looked_at"] for c in changes if c.get("looked_at")), default=None)
+
+
 def sees_all(changes):
     """Do we see every security fix in these changes?"""
     gone = set()
-    for group in (group for change in changes for group in change.get("groups", [])):
+    for group in (group for change in changes for group in change.get("groups") or []):
         if group["kind"] == "added" and gone.intersection(group["packages"]):
             return False  # it went away and came back with another version. No change shows the fixes between the two
         if group["kind"] == "removed":
             gone.update(group["packages"])
     # If one of several changes brought older packages, we cannot add up the fixes exactly.
-    return all(explain.complete(c.get("marks", ["unknown"]), c.get("groups", [])) for c in changes) and not (
+    return all(explain.complete(c.get("marks", ["unknown"]), c.get("groups") or []) for c in changes) and not (
         len(changes) > 1 and any("older" in c.get("marks", ()) for c in changes))
 
 

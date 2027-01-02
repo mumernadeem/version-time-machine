@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 
 import explain
@@ -118,7 +118,9 @@ def describe(change, read_old, read_new, sources, looked_at):
                 "Only Windows, other processor types or the record of the build changed.", "marks": ["nothing"], "reasons": [],
                 "groups": [], "fixes": [], "settings": []}
     difference = inside.compare(old, new)
+    sources.know_all_until(new["built"])
     found = [] if difference["partial"] else sources.between(old["system"], new["system"], difference["packages"])
+    difference["unsure"] = not difference["partial"] and sources.unsure  # it belongs to the last answer of between()
     result = {**result, **explain.story(difference, found), "fixes": found,
               "system": {"old": old["system"], "new": new["system"]},
               "built": {"old": old["built"], "new": new["built"]}, "same_scanner": difference["same_scanner"],
@@ -170,6 +172,10 @@ def recorded_changes(folder):
                    "noticed": change["noticed"], "source": "recorder"}
 
 
+def waits_too_long(change, now):
+    return history.parse_time(now) - history.parse_time(change["noticed"]) > timedelta(days=2)
+
+
 def enough(number, most, started):
     if number < most and time.monotonic() - started < MOST_SECONDS:
         return False
@@ -179,13 +185,14 @@ def enough(number, most, started):
 
 def run(folder, sources, builds, most, now):
     """Look inside the changes that are new. Stop early if a registry asks for a break."""
-    registries, done, failed, waiting, started = {}, 0, 0, 0, time.monotonic()
+    registries, done, failed, waiting, late, started = {}, 0, 0, 0, 0, time.monotonic()
     saved = explanations.ExplanationStore(folder / "inside").current().saved
     for change in recorded_changes(folder):
         path = place(folder, change, saved)
         if not path:
             continue
         if enough(done + failed - waiting, most, started):
+            late += waits_too_long(change, now())  # the oldest one that has to wait
             break
         registry = registries.setdefault(change["image"], inside.Registry(change["image"]))
         sources.after = history.parse_time(change["noticed"]).timestamp()
@@ -198,6 +205,7 @@ def run(folder, sources, builds, most, now):
             print(f"  could not look inside {change['image']}: {type(err).__name__}: {err}"
                   f"{f' ({err.__cause__})' if err.__cause__ else ''}", file=sys.stderr)
             if not builds.give_up(path.stem, err):
+                late += waits_too_long(change, now())
                 continue  # no file is written, so the next run tries it again
             result = cannot_look(change, "every try failed", now())
         else:
@@ -205,7 +213,9 @@ def run(folder, sources, builds, most, now):
         write_json(path, result)
         print(f"{history.short_name(change['image'])}: {result['headline']}")
     print(f"Looked inside {explain.many(done, 'change')}, {failed} failed.")
-    return 1 if failed >= 5 and not done else 0  # one strange image is no reason for an alarm
+    if late:  # perhaps the address of a public list is another one now. That does not go away by itself
+        print(f"{explain.many(late, 'change waits', 'changes wait')} for more than 2 days.", file=sys.stderr)
+    return 1 if late or (failed >= 5 and not done) else 0  # one strange image is no reason for an alarm
 
 
 def collect(folder, builds, most):

@@ -24,11 +24,11 @@ website, 3.14 to look inside images with a new kind of packing (zstd).
 
 Kubernetes and Docker keep the copy that they already have. When the makers of an
 image publish security fixes under the same version number, the number does not
-show it. This command does:
+show it. This does:
 
 ```sh
-git clone --depth 1 https://github.com/mumernadeem/version-time-machine && cd version-time-machine
-kubectl get pods -A -o json | python3 check.py
+git clone --depth 1 https://github.com/mumernadeem/version-time-machine
+kubectl get pods -A -o json | python3 version-time-machine/check.py
 ```
 
 ```
@@ -39,23 +39,32 @@ OLD    postgres:16.16   (shop/db-0)
          glibc        2.41-12+deb13u5 -> 2.41-12+deb13u6   8 fixes
 ```
 
+Run it where `kubectl` works. With K3s, that is the main server, because a worker has
+no key for the cluster.
+
 It only reads. It asks the registries of your images, Amazon's public copy of the
 official images, and the public security lists of Debian, Ubuntu, Alpine, Red Hat
 and CISA. The first run can download about 100 MB. Nothing about your cluster is
 sent to us. For Docker without Kubernetes, or for one image:
 
 ```sh
-docker image ls -a --digests --format '{{.Repository}}:{{.Tag}}@{{.Digest}}' | python3 check.py
-python3 check.py postgres:16.16@sha256:...
+docker image ls -a --digests --format '{{.Repository}}:{{.Tag}}@{{.Digest}}' | python3 version-time-machine/check.py
+python3 version-time-machine/check.py postgres:16.16@sha256:...
 ```
 
-`--fail` ends with an error if fixes are missing, or if we cannot see that in an old
-copy. We look up fixes only for the packages of the system. So we cannot see it if the
-program itself has another version, or if the system inside is another release. Images
-that could not be checked are no error. `--json` is for other programs, and `--deep`
-also looks inside images whose makers publish no package list. That needs a download.
-It looks at Linux on normal Intel and AMD computers. For others, add for example
-`--platform linux/arm64`.
+`--fail` ends with an error if fixes are missing, if we cannot see that in an old copy,
+or if no image could be checked. We look up fixes only for the packages of the system.
+So we cannot see it if the program itself has another version, or if the system inside
+is another release. Packages from another source, such as `mongodb-mongosh`, are in no
+public list, so we show no fixes for them.
+
+If we could check only some of the images, that is no error, but the program names the
+others. If there is nothing to check, for example because `kubectl` did not work, it
+always ends with an error.
+
+`--json` is for other programs, and `--deep` also looks inside images whose makers
+publish no package list. That needs a download. It looks at Linux on normal Intel and
+AMD computers. For others, add for example `--platform linux/arm64`.
 
 ## For Renovate
 
@@ -92,11 +101,12 @@ these rules.
 ## Try the recorder
 
 ```sh
+cd version-time-machine        # the folder that "git clone" made
 python3 -m unittest            # run the tests
+python3 recorder.py rebuild    # read the saved recordings into the database
 python3 recorder.py run        # record every image in images.txt
 python3 recorder.py changes    # list every change found so far
 python3 recorder.py show docker.io/library/postgres:16.16
-python3 recorder.py rebuild    # recreate the database from the saved files
 ```
 
 One run with the included list takes about 5 to 10 minutes.
@@ -382,7 +392,10 @@ The files for Renovate need one setting in the repository: **Settings > Pages >
 Source: GitHub Actions**.
 
 For a message when it fails, save the address of a second check at healthchecks.io
-in `alert_url_hourly.txt`.
+in `alert_url_hourly.txt`. A run also counts as failed if we could not look at one of
+the images for 2 days, or if the first look at a new one fails. If its makers deleted
+it, delete its line in `repositories.txt`, too. The same happens if an explanation
+waits for more than 2 days, for example because a public list has a new address.
 
 To explain older changes of official images, copy a part of Docker's public
 archive. The whole archive has 24 GB and can fill your disk. This copy needs only

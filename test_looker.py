@@ -65,6 +65,13 @@ class Ask(LookerBase):
         looker.Looker(self.folder / "compare", None, None).ask(self.IMAGE, self.old, self.new)  # also after a restart
         self.assertEqual(len(self.server.asked), asked)
 
+    def test_a_saved_list_from_before_the_new_build(self):
+        """Somebody opens the link in a pull request some minutes after the build, and we remember this answer for ever."""
+        self.looker.sources = self.security.with_an_older_list()
+        self.looker.ask(self.IMAGE, self.old, self.new)
+        self.looker.work_once()
+        self.assertEqual(self.looker.ask(self.IMAGE, self.old, self.new)["result"]["marks"], ["security"])
+
     def test_a_failure_is_explained_and_not_repeated_at_once(self):
         def private(url, method="GET", token=None):
             raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO())

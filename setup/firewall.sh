@@ -17,6 +17,7 @@ ipv6_rule() { ip6tables -w 30 "$1" INPUT ${2:-} ! -i lo -p tcp -m multiport --dp
 ipv6_pods_rule() { ip6tables -w 30 "$1" INPUT ${2:-} -i cni0 -j DROP; }
 
 if [ "${1:-}" = remove ]; then
+    iptables -w 30 -S INPUT >/dev/null || exit 1  # it says why, for example if you are not root. The next lines hide errors
     for rule in input_rule forward_rule raw_rule ipv6_rule ipv6_pods_rule; do
         while "$rule" -C 2>/dev/null; do "$rule" -D; done
     done
